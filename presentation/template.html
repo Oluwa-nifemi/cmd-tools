@@ -391,6 +391,7 @@ h1.cover-title { font-size: clamp(2.5rem, 5.6vw, 4.6rem); line-height: 1.04; max
 #comment-popup-save:hover { background: var(--accent); color: var(--on-accent); opacity: .9; }
 .comment-item { background: var(--paper-2); border-color: var(--rule); border-radius: var(--radius-sm); }
 .comment-toast { font-family: var(--font-body); border-radius: 999px; background: var(--ink); color: var(--paper); }
+.comment-storage-warning { margin: 1rem; padding: .8rem; font-size: .9rem; line-height: 1.5; color: var(--warn-ink); background: var(--warn-soft); border-radius: var(--radius-sm); }
 </style>
 </head>
 <body>
@@ -454,6 +455,7 @@ h1.cover-title { font-size: clamp(2.5rem, 5.6vw, 4.6rem); line-height: 1.04; max
     <button id="comments-export-btn">Copy for Claude Code</button>
     <button id="comments-panel-close" aria-label="Close">✕</button>
   </div>
+  <p id="comment-storage-warning" class="comment-storage-warning" hidden>Comments are saved only in this tab. Reloading or closing it will lose them. Copy your comments before leaving.</p>
   <div id="comments-list" class="comments-list"></div>
 </div>
 <div id="comment-toast" class="comment-toast"></div>
@@ -552,11 +554,23 @@ h1.cover-title { font-size: clamp(2.5rem, 5.6vw, 4.6rem); line-height: 1.04; max
     var exportBtn = document.getElementById('comments-export-btn');
     var toast = document.getElementById('comment-toast');
 
+    var tabComments;
+    var storageUnavailable = false;
+    var storageWarning = document.getElementById('comment-storage-warning');
+
     function loadComments() {
-      try { return JSON.parse(localStorage.getItem(STORE_KEY) || '[]'); } catch (e) { return []; }
+      if (tabComments === undefined) {
+        try { tabComments = JSON.parse(localStorage.getItem(STORE_KEY) || '[]'); }
+        catch (e) { tabComments = []; storageUnavailable = true; }
+      }
+      storageWarning.hidden = !storageUnavailable;
+      return tabComments;
     }
     function saveComments(list) {
-      localStorage.setItem(STORE_KEY, JSON.stringify(list));
+      tabComments = list;
+      try { localStorage.setItem(STORE_KEY, JSON.stringify(list)); storageUnavailable = false; }
+      catch (e) { storageUnavailable = true; }
+      storageWarning.hidden = !storageUnavailable;
       renderCount(list);
     }
     function renderCount(list) {
@@ -684,7 +698,7 @@ h1.cover-title { font-size: clamp(2.5rem, 5.6vw, 4.6rem); line-height: 1.04; max
       insertMarker(activeRange);
       window.getSelection().removeAllRanges();
       closePopup();
-      showToast('Comment saved (' + list.length + ' total)');
+      showToast(storageUnavailable ? 'Comment saved in this tab only. Reloading will lose it.' : 'Comment saved (' + list.length + ' total)');
     });
 
     function renderPanel() {
@@ -734,10 +748,14 @@ h1.cover-title { font-size: clamp(2.5rem, 5.6vw, 4.6rem); line-height: 1.04; max
         renderPanel();
         showToast('Copied ' + count + ' comment(s) & cleared — paste into Claude Code');
       }
+      function copyWithFallback() {
+        if (fallbackCopy(out)) done();
+        else showToast('Copy failed. Your comments are still saved in this tab.');
+      }
       if (navigator.clipboard && navigator.clipboard.writeText) {
-        navigator.clipboard.writeText(out).then(done, function () { fallbackCopy(out); done(); });
+        navigator.clipboard.writeText(out).then(done, copyWithFallback);
       } else {
-        fallbackCopy(out); done();
+        copyWithFallback();
       }
     });
 
@@ -745,8 +763,10 @@ h1.cover-title { font-size: clamp(2.5rem, 5.6vw, 4.6rem); line-height: 1.04; max
       var ta = document.createElement('textarea');
       ta.value = text; ta.style.position = 'fixed'; ta.style.opacity = '0';
       document.body.appendChild(ta); ta.select();
-      try { document.execCommand('copy'); } catch (e) {}
+      var copied = false;
+      try { copied = document.execCommand('copy'); } catch (e) {}
       document.body.removeChild(ta);
+      return copied;
     }
 
     renderCount();
