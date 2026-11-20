@@ -28,7 +28,7 @@ weeks later.
 ## Element rules
 
 - Use `.callout` for context, decisions, and caveats.
-- Use tables, pills, and SVGs to make dense material scannable.
+- Use tables, chips (`chip chip-good|warn|bad|info`), and diagrams to make dense material scannable. HTML flows (`.flow` with `tone-a` to `tone-e`) and `.panel` cards are the default diagram; use SVG only when needed. The old `.pill` names still work.
 - Split sections when concepts have different actors or flows.
 - Put input and output examples beside the transformation they explain.
 - Use tables only for real comparisons with shared dimensions.
