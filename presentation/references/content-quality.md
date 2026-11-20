@@ -34,8 +34,7 @@ Read this file for every artifact.
   support the point.
 - Remove operational diagnostics such as span counts, token counts, trace IDs,
   or internal call counts unless they support a decision. If the audience may
-  need them, provide a labelled drill-down link or modal instead of placing raw
-  numbers on the slide.
+  need them, put them on a labelled appendix slide or visible appendix section.
 
 ## Plain writing
 

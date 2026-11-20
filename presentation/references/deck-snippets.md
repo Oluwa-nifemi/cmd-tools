@@ -8,6 +8,9 @@ Use these classes instead of inline styles. Each block is a complete pattern. Co
 <p class="lede">State the point in one or two sentences.</p>
 ```
 
+Code blocks are always visible and are not clickable. Split long excerpts
+across slides instead of adding a popup.
+
 ## Two columns: code beside bullets, or done beside next
 
 ```html

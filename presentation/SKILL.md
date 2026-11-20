@@ -63,6 +63,13 @@ python3 scripts/stall_watch.py <output> [--stall-minutes 15] [--max-minutes 120]
 
 On `STALLED`, interrupt and resume the same agent, instructing it to make a small edit immediately; do not restart from scratch. Report stalls to the user.
 
+## Content visibility
+
+Keep presentation content visible. Do not use content popups, code modals, or
+click-to-expand blocks. For decks, split overflow across slides. For pages,
+keep it in the scrolling document or a visible appendix section. Contents and
+comment controls are unchanged by this rule.
+
 ## Feedback revisions
 
 The artifact owner (normally the main assistant) handles revisions in the existing context. If rendering was delegated, resume the same renderer when practical. Do not create a new brief for small changes; update it only when purpose, structure, or source of truth changes.

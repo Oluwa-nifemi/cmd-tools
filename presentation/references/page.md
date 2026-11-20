@@ -34,8 +34,8 @@ weeks later.
 - Use tables only for real comparisons with shared dimensions.
 - Use cards only for independent items, not sequential instructions.
 - Prefer a short text or labelled flow for a simple procedure.
-- Keep optional appendix material visible or place it in a clearly labelled
-  modal. Do not use `<details>` or generic “more” labels.
+- Keep appendix material visible in the scrolling document. Do not use content
+  popups, click-to-expand code, `<details>`, or generic “more” labels.
 - Apply the same metric rule as decks: measurement, baseline, change, and why
   it matters must appear together.
 - Pills and badges must stay on one line. Give their table column enough width;

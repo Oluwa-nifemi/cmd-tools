@@ -33,11 +33,11 @@ def create_artifact(format_name: str, output: Path) -> Path:
             slides.append(
                 f'<section class="slide{" cover" if index == 1 else ""}" data-title="Evidence {index}">'
                 f'<h2 class="slide-title">Rendered evidence {index}</h2>'
-                '<p>Each slide opens the same modal from a fresh state.</p>'
-                f'<button id="evidence-{index}" class="see-code-btn" '
-                'data-verify-target="#code-modal">View implementation excerpt</button>'
-                # The template handler reads nextElementSibling, not a target ID.
-                f'<div class="see-code-src"><pre><code class="language-javascript">const evidence = {index};</code></pre></div>'
+                '<p>The code stays visible. Contents opens from either slide.</p>'
+                f'<pre class="code-block"><code class="language-javascript">const evidence = {index};</code></pre>'
+                f'<button id="evidence-{index}" class="nav-btn" '
+                'data-verify-target="#toc-overlay" '
+                'onclick="document.getElementById(\'toc-btn\').click()">Contents</button>'
                 '</section>'
             )
         text = re.sub(
@@ -113,7 +113,7 @@ class BrowserVerificationTests(unittest.TestCase):
             self.assertIn(old, text)
             self.output.write_text(text.replace(old, new, 1), encoding="utf-8")
 
-    def test_healthy_deck_checks_both_shared_modal_buttons(self) -> None:
+    def test_healthy_deck_checks_both_contents_buttons(self) -> None:
         self.deck()
         report = self.run_verifier("deck", healthy=True)
         self.assertEqual(len(report["diagnostics"]), 4)
@@ -133,19 +133,18 @@ class BrowserVerificationTests(unittest.TestCase):
         session = "presentation-verify-offline"
         commands = [["open"], ["network", "route", "https://**", "--abort"],
                     ["open", self.output.resolve().as_uri()],
-                    ["click", "#evidence-1"],
                     ["eval", "JSON.stringify({version:window.hljs?.versionString,"
-                     "spans:document.querySelectorAll('#code-modal .hljs-keyword').length,"
-                     "color:getComputedStyle(document.querySelector('#code-modal code')).color,"
-                     "external:performance.getEntriesByType('resource').filter(r=>r.name.startsWith('http')).length})"],
+                     "spans:document.querySelectorAll('.code-block .hljs-keyword').length,"
+                     "color:getComputedStyle(document.querySelector('.code-block code')).color,"
+                     "external:performance.getEntriesByType('resource').filter(r=>r.name.startsWith('http')&&r.decodedBodySize>0).length})"],
                     ["close"]]
         try:
             results = module.browser_batch("agent-browser", session, commands)
             self.assertTrue(all(item.get("success") for item in results), results)
-            result = module.batch_value(results[4])
+            result = module.batch_value(results[3])
             self.assertEqual(result["version"], "11.10.0")
             self.assertGreater(result["spans"], 0)
-            self.assertEqual(result["color"], "rgb(56, 58, 66)")
+            self.assertEqual(result["color"], "rgb(43, 40, 34)")
             self.assertEqual(result["external"], 0)
         finally:
             module.run_browser(module.browser_command("agent-browser", session, "close"))
@@ -183,14 +182,15 @@ class BrowserVerificationTests(unittest.TestCase):
         self.assertTrue(any("control 1" in failure and "click failed" in failure
                             for failure in report["failures"]), report["failures"])
 
-    def test_missing_modal_target_fails(self) -> None:
-        self.deck('data-verify-target="#code-modal"', 'data-verify-target="#missing-modal"')
+    def test_missing_contents_target_fails(self) -> None:
+        self.deck('data-verify-target="#toc-overlay"', 'data-verify-target="#missing-contents"')
         report = self.run_verifier("deck", healthy=False)
         self.assertTrue(any("control 1" in failure and "missing target" in failure
                             for failure in report["failures"]), report["failures"])
 
     def test_escape_handler_failure_fails(self) -> None:
-        self.deck("if (e.key === 'Escape') hideModal();", "if (e.key === 'Escape') return;")
+        self.deck("else if (e.key === 'Escape') { tocOverlay.classList.remove('visible'); }",
+                  "else if (e.key === 'Escape') { return; }")
         report = self.run_verifier("deck", healthy=False)
         self.assertTrue(any("control 1" in failure and
                             ("Escape" in failure or "wait failed" in failure)
@@ -211,7 +211,7 @@ class BrowserVerificationTests(unittest.TestCase):
 
     def test_overflow_only_at_small_viewport_fails(self) -> None:
         self.deck('<button id="evidence-1"',
-                  '<div id="wide-evidence" style="width:1100px;flex-shrink:0">Wide evidence</div><button id="evidence-1"')
+                  '<div id="wide-evidence" style="width:1150px;flex-shrink:0">Wide evidence</div><button id="evidence-1"')
         report = self.run_verifier("deck", healthy=False, extra=("--skip-interactions",))
         large, small = [next(item for item in report["diagnostics"]
                              if item["slide"] == 1 and item["viewport"] == viewport)

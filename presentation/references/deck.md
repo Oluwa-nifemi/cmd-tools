@@ -16,9 +16,9 @@ region between the template markers.
 - Do not make a slide cryptic to keep it short. If a mechanism needs several
   steps, split it across slides or show one worked example in visible content.
 - Keep examples beside the claim or step they explain.
-- Use the template’s modal only for optional dense evidence such as exact code,
-  prompt excerpts, or output comparisons. Give every trigger a specific label
-  such as “Compare outputs” or “View prompt changes.”
+- Show code, prompt excerpts, and output comparisons directly on the slide.
+  Do not use content popups or click-to-expand code. Move overflow to another
+  slide, including a visible appendix slide when needed.
 - A prominent metric must show what was measured, the baseline, what changed,
   and why it matters. Do not use a large number as decoration.
 - Introduce a concept before its demo, limitation, or optimization. Put prose

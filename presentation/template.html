@@ -5,7 +5,7 @@
 
   Satisfies every hard invariant in SKILL.md: <base target="_blank" />, hash
   routing per slide, @media print stylesheet, Export-to-PDF button, keyboard and
-  touch navigation, TOC overlay, one reusable modal, reviewer comments.
+  touch navigation, TOC overlay, reviewer comments.
 
   Navigation is DERIVED FROM THE DOM: it reads every <section class="slide"> and
   its data-title. Add, remove or reorder slides freely. Do not reintroduce a
@@ -20,8 +20,8 @@
     2. Replace the example slide between the SLIDES START and END markers.
          <section class="slide" data-title="Short TOC label"> ... </section>
        The first slide is the cover (class "slide cover").
-    3. Fill content. Keep load-bearing content visible. Use the modal only for
-       optional dense evidence. Do NOT rewrite the CSS or JS below SLIDES:END.
+    3. Keep all content visible. Split overflow across slides; use page format
+       for a scrollable document. Do NOT rewrite the CSS or JS below SLIDES:END.
 
   The template reduces structural risk. It does not prove browser behavior.
   Run source lint and browser verification after every render or revision.
@@ -236,16 +236,11 @@ td.res.bad { color: var(--bad-ink); }
 
 /* Code */
 .code-block {
-  cursor: pointer; position: relative; background: var(--code-surface); color: var(--code-ink); border: 1px solid var(--code-edge);
+  background: var(--code-surface); color: var(--code-ink); border: 1px solid var(--code-edge);
   border-radius: var(--radius-sm); padding: 1em 1.2em; margin: 0; overflow-x: auto; max-width: 100%;
 }
-.code-block::after { content: "\2197"; position: absolute; top: .5em; right: .7em; opacity: .35; pointer-events: none; font-size: .9em; }
-.code-block:hover::after { opacity: 1; }
-.code-block code, .see-code-src, #code-modal-content code { font-family: var(--font-mono); font-size: max(12.5px, .8em); line-height: 1.65; background: none; padding: 0; color: inherit; white-space: pre; }
-.code-block code.hljs, #code-modal-content code.hljs { background: transparent; padding: 0; }
-.see-code-src { display: none; }
-.see-code-btn { font-family: var(--font-body); font-size: .85em; font-weight: 500; color: var(--accent-ink); cursor: pointer; background: var(--accent-soft); border: 1px solid var(--accent-edge); border-radius: 999px; padding: .4em 1em; }
-.see-code-btn:hover { background: var(--card); }
+.code-block code { font-family: var(--font-mono); font-size: max(12.5px, .8em); line-height: 1.65; background: none; padding: 0; color: inherit; white-space: pre; }
+.code-block code.hljs { background: transparent; padding: 0; }
 .compare-label { display: flex; align-items: center; gap: .6em; margin-bottom: .6em; }
 
 .rail.good { --rail: var(--good); }
@@ -306,14 +301,6 @@ h1.cover-title { font-size: clamp(2.5rem, 5.6vw, 4.6rem); line-height: 1.04; max
 
 @media (prefers-reduced-motion: reduce) { .slide { transition: none; } }
 
-/* Modal */
-#code-modal { display: none; position: fixed; inset: 0; background: var(--scrim); backdrop-filter: blur(6px); z-index: 200; align-items: center; justify-content: center; }
-#code-modal.visible { display: flex; }
-#code-modal-inner { background: var(--card); color: var(--ink); max-width: 110ch; max-height: 92vh; width: 90%; border: 1px solid var(--rule); border-radius: calc(var(--radius) + 4px); padding: 1.6rem 1.8rem; position: relative; box-shadow: var(--shadow-lg); }
-#code-modal-content { font-size: .95rem; overflow: auto; max-height: 82vh; }
-#code-modal-content pre { margin: 0; background: var(--code-surface); color: var(--code-ink); padding: 1em 1.2em; border-radius: var(--radius-sm); }
-#code-modal-close { position: absolute; top: .7rem; right: .9rem; font-size: 1rem; cursor: pointer; border: none; background: var(--paper-2); color: var(--ink-faint); width: 2rem; height: 2rem; border-radius: 50%; }
-
 /* Navigation chrome: faint until hovered or focused. */
 #nav-controls, #toc-btn { opacity: .55; transition: opacity .2s ease-out; }
 #nav-controls:hover, #nav-controls:focus-within, #toc-btn:hover, #toc-btn:focus-visible { opacity: 1; }
@@ -352,7 +339,6 @@ h1.cover-title { font-size: clamp(2.5rem, 5.6vw, 4.6rem); line-height: 1.04; max
   .slide > * + * { margin-top: .9rem !important; }
   .slide:last-of-type { break-after: auto; page-break-after: auto; }
   #nav-controls, .toc-overlay, #toc-btn, .slide-counter, .export-btn, .nav-btn { display: none !important; }
-  #code-modal, .see-code-btn { display: none !important; }
   .comment-popup, .comments-panel, .comment-toast, .comment-marker, .selection-comment-btn { display: none !important; }
   * { print-color-adjust: exact; -webkit-print-color-adjust: exact; }
 }
@@ -434,9 +420,7 @@ h1.cover-title { font-size: clamp(2.5rem, 5.6vw, 4.6rem); line-height: 1.04; max
     </div>
     <div class="note-box decision"><b>Decision.</b> Short note beside the point it supports.</div>
 
-    <!-- Optional evidence modal. Use a specific label and declare the revealed target for verification. -->
-    <div><button class="see-code-btn" data-verify-target="#code-modal">View implementation excerpt</button>
-    <div class="see-code-src"><pre><code class="language-clojure">(comment "example")</code></pre></div></div>
+    <pre class="code-block"><code class="language-clojure">(comment "example")</code></pre>
   </section>
 
   <!-- SLIDES:END -->
@@ -453,10 +437,6 @@ h1.cover-title { font-size: clamp(2.5rem, 5.6vw, 4.6rem); line-height: 1.04; max
   <button class="nav-btn" id="comments-panel-btn" title="View/export comments">Comments (<span id="comment-count">0</span>)</button>
 </div>
 <div class="toc-overlay" id="toc-overlay"><div class="toc-list" id="toc-list"></div></div>
-<div id="code-modal"><div id="code-modal-inner">
-  <button id="code-modal-close" aria-label="Close">✕</button>
-  <div id="code-modal-content"></div>
-</div></div>
 
 <!-- ── Comment feature chrome (additive, see SKILL.md "Reviewer comments") ── select any text on a slide; a 💬 bubble appears near the selection ── -->
 <button id="selection-comment-btn" class="selection-comment-btn">💬 Comment</button>
@@ -517,12 +497,7 @@ h1.cover-title { font-size: clamp(2.5rem, 5.6vw, 4.6rem); line-height: 1.04; max
     document.getElementById('toc-btn').addEventListener('click', function () { tocOverlay.classList.toggle('visible'); });
     tocOverlay.addEventListener('click', function (e) { if (e.target === tocOverlay) tocOverlay.classList.remove('visible'); });
 
-    // Keyboard — don't navigate slides while the modal is open.
     document.addEventListener('keydown', function (e) {
-      if (document.getElementById('code-modal').classList.contains('visible')) {
-        if (e.key === 'Escape') hideModal();
-        return;
-      }
       if (e.key === 'ArrowRight' || e.key === ' ' || e.key === 'PageDown') { e.preventDefault(); next(); }
       else if (e.key === 'ArrowLeft' || e.key === 'PageUp') { e.preventDefault(); prev(); }
       else if (e.key === 'Escape') { tocOverlay.classList.remove('visible'); }
@@ -545,25 +520,6 @@ h1.cover-title { font-size: clamp(2.5rem, 5.6vw, 4.6rem); line-height: 1.04; max
       show(0, false);
     }
     window.addEventListener('hashchange', fromHash);
-
-    // Code modal — one-shot highlight, NO MutationObserver (infinite-loop trap)
-    var codeModal = document.getElementById('code-modal');
-    var codeModalContent = document.getElementById('code-modal-content');
-    function showCode(html) {
-      codeModalContent.innerHTML = html;
-      if (window.hljs) { codeModalContent.querySelectorAll('pre code').forEach(function (el) { hljs.highlightElement(el); }); }
-      codeModal.classList.add('visible');
-    }
-    function hideModal() { codeModal.classList.remove('visible'); }
-    document.querySelectorAll('.see-code-btn').forEach(function (btn) {
-      var src = btn.nextElementSibling;
-      btn.addEventListener('click', function () { if (src) showCode(src.innerHTML); });
-    });
-    document.querySelectorAll('.code-block').forEach(function (block) {
-      block.addEventListener('click', function () { showCode('<pre>' + block.innerHTML + '</pre>'); });
-    });
-    document.getElementById('code-modal-close').addEventListener('click', hideModal);
-    codeModal.addEventListener('click', function (e) { if (e.target === codeModal) hideModal(); });
 
     // Highlight any inline code blocks once on load
     document.addEventListener('DOMContentLoaded', function () {
@@ -617,7 +573,7 @@ h1.cover-title { font-size: clamp(2.5rem, 5.6vw, 4.6rem); line-height: 1.04; max
       setTimeout(function () { toast.classList.remove('visible'); }, 2200);
     }
     function isChrome(node) {
-      return !!(node && node.closest && node.closest('#comment-popup, #comments-panel, #selection-comment-btn, #nav-controls, #toc-overlay, #code-modal'));
+      return !!(node && node.closest && node.closest('#comment-popup, #comments-panel, #selection-comment-btn, #nav-controls, #toc-overlay'));
     }
     function locationFor(node) {
       var el = node.nodeType === 1 ? node : node.parentElement;

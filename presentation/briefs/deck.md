@@ -1,8 +1,8 @@
 # Deck brief
 
 Start with the fields in [common.md](common.md). Add the deck fields below.
-Audience tunes depth: execs get shorter content and few or no code modals; eng
-keeps deep-dive detail and code.
+Audience tunes depth: executives get shorter excerpts; engineers keep more
+detail and code. All content stays visible. Split overflow across slides.
 
 ## Deck fields
 
@@ -18,7 +18,6 @@ keeps deep-dive detail and code.
 <ordered list. Each slide is a `### Slide:` heading with these sub-fields:>
 <- Source: where content comes from. Either "inline" or absolute file path(s)>
 <- Visible content: all content needed to understand the slide>
-<- Modal content: optional dense evidence; "none" or "n/a" if absent>
 <- Notes (optional): per-slide rendering hints>
 
 ### Slide: <slide title>
@@ -26,7 +25,6 @@ Source: <inline | path/to/file.md>
 Visible content:
 - Bullet 1
 - Bullet 2
-Modal content:
 - More detail point 1
 - Source link: [Issue #1234](https://...)
 Notes: <optional>
@@ -35,9 +33,9 @@ Notes: <optional>
 ...
 
 ## Code block candidates (optional)
-<slides where a "See code" modal affordance is warranted, with the code source>
+<slides where visible code excerpts belong, with the code source>
 - Slide "<slide title>": /path/to/file.ext lines 42-78
-- Slide "<other slide>": inline (provide the code in the slide's expanded content)
+- Slide "<other slide>": inline (provide the code directly on the slide)
 ```
 
 ## Worked example: minimal deck
@@ -68,7 +66,6 @@ Visible content:
 - Land the new auth flow behind a flag
 - Reduce p99 latency on /search to <300ms
 - Onboard two new engineers
-Modal content: none
 
 ### Slide: What went well
 Source: inline
@@ -76,7 +73,6 @@ Visible content:
 - Auth flow shipped on time, zero rollbacks
 - New engineers both have first PRs merged
 - Pairing on Wednesdays is sticking
-Modal content:
 - Auth: flag is at 5%, no incidents reported
 - New eng onboarding doc was rewritten before they joined — paid off
 
@@ -86,7 +82,6 @@ Visible content:
 - /search p99 still at 480ms
 - Two incidents from the deploy pipeline (slow rollouts)
 - Sprint planning ran 90 minutes
-Modal content:
 - /search: identified the N+1 in `searchClusters`, fix in flight
 - Pipeline: argo timeout config wrong, will be PR'd next sprint
 
@@ -96,13 +91,12 @@ Visible content:
 - Land /search N+1 fix (owner: A)
 - Argo timeout config PR (owner: B)
 - Cap sprint planning at 60min via timer (owner: C)
-Modal content: none
 
 ## Source files to read
 (none — all content inline)
 ```
 
-That's the minimum a brief looks like. No source files, no code modals, no aesthetic overrides — defaults handle everything.
+That's the minimum a brief looks like. No source files or aesthetic overrides — defaults handle everything.
 
 ## Worked example: research deck (with source files)
 
@@ -132,43 +126,39 @@ What we found, what we decided, what to do next
 ### Slide: Cover
 Source: inline (use Title, Subtitle, Cover metadata above)
 Visible content: (cover-slide rendering)
-Modal content: none
 
 ### Slide: Where we landed
 Source: /Users/me/work/myproj/local/litellm-context-management_research/research-notes.md (the "Outcome at a glance → After" section if present, else the Decisions table summary)
 Visible content: <distill into 5-7 bullets summarising the wins>
-Modal content: <pointer to research-notes.md, key decision links>
+Additional visible evidence: <pointer to research-notes.md, key decision links>
 
 ### Slide: Before
 Source: /Users/me/work/myproj/local/litellm-context-management_research/research-notes.md (the "Outcome at a glance → Before" section)
 Visible content: <verbatim from Before section>
-Modal content: <none — Before should be stark>
 
 ### Slide: What we found
 Source: research-notes.md
 Visible content: <constraints that ruled out simpler paths>
-Modal content: <links to step files where each constraint was discovered>
+Additional visible evidence: <links to step files where each constraint was discovered>
 
 ### Slide: Open questions
 Source: research-notes.md "Open questions" section
 Visible content: <each open question as a bullet>
-Modal content: <context for each>
+Additional visible evidence: <context for each>
 Notes: omit slide entirely if Open questions section is empty
 
 ### Slide: Next steps
 Source: research-notes.md "Next steps" section
 Visible content: <prioritized list>
-Modal content: <none>
 
 ### Slide: Section divider — The arc (deep dive)
 Source: inline
 Visible content: large heading "The arc (deep dive)" with subtext "stop here if you don't need the chronology"
-Modal content: none
 
 ### Slide: Step 1 — <title from steps/step-1-*.md>
 Source: /Users/me/work/myproj/local/litellm-context-management_research/steps/step-1-litellm.md
 Visible content: <step Summary section + Decision line>
-Modal content: <step body>
+Additional visible evidence: <step body>
 Notes: if step contains **Reframe**, apply amber left-border
 
 ### Slide: Step 2 — ...
@@ -177,18 +167,15 @@ Notes: if step contains **Reframe**, apply amber left-border
 ### Slide: Section divider — Decisions
 Source: inline
 Visible content: large heading "Decisions"
-Modal content: none
 
 ### Slide: Decisions
 Source: research-notes.md "Decisions and rejected alternatives" table
 Visible content: <render the table — split across multiple slides if it doesn't fit on one>
-Modal content: <none — the table is the content>
 Notes: the "why rejected" column is the focal point; visually emphasize it
 
 ### Slide: Files reference / closing
 Source: research-notes.md "Quick reference" section
 Visible content: <files investigated>
-Modal content: <none>
 
 ## Source files to read
 - /Users/me/work/myproj/local/litellm-context-management_research/research-notes.md
@@ -225,7 +212,6 @@ Visible content:
 - 3 layers: HTTP routing → domain services → persistence
 - Entry point: src/main.py
 - ~12k lines, 4 bounded contexts (workspaces, components, integrations, auth)
-Modal content:
 - Tech stack: FastAPI, SQLAlchemy, Pydantic v2
 - Test infrastructure: pytest + factories
 
@@ -235,7 +221,6 @@ Visible content:
 - FastAPI routers, one file per bounded context
 - Auth middleware: src/middleware/auth.py
 - Error handlers: src/middleware/errors.py
-Modal content:
 - Route registration pattern
 - Response model conventions
 
@@ -245,7 +230,6 @@ Visible content:
 - Aggregate root: Workspace
 - Commands: CreateWorkspace, ArchiveWorkspace, AddMember
 - Queries: list_workspaces, get_workspace_by_id
-Modal content:
 - CQRS split is loose; queries live in same file as aggregate
 - Authorization checked at command level, not route level
 
@@ -255,7 +239,6 @@ Visible content:
 - SQLAlchemy ORM, migrations via Alembic
 - Repositories per aggregate
 - No raw SQL except in 2 reporting queries
-Modal content:
 - Connection pooling: SQLAlchemy default + asyncpg
 - Migration runbook: docs/migrations.md
 
