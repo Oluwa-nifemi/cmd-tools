@@ -81,7 +81,7 @@
   --rail-w: 3px;
   --shadow: 0 1px 0 rgba(30,27,22,.04), 0 10px 28px -16px rgba(30,27,22,.22);
   --shadow-lg: 0 30px 80px -24px rgba(30,27,22,.35);
-  --deco: radial-gradient(900px 500px at 88% -10%, rgba(43,74,126,.08), transparent 60%), radial-gradient(rgba(60,50,30,.04) 1px, transparent 1px) 0 0/3px 3px;
+  --deco: none;
   --chrome-bg: rgba(255,253,248,.82);
   --scrim: rgba(40,34,24,.38);
   --code-surface: #faf6ec;
@@ -262,7 +262,6 @@ body { background: var(--paper); color: var(--ink); font-family: var(--font-body
 #stage { position: relative; height: 100vh; width: 100vw; overflow: hidden; }
 #stage::before { content: ""; position: absolute; inset: 0; background: var(--deco); pointer-events: none; }
 
-#progress { position: fixed; top: 0; left: 0; height: 3px; width: 0; background: var(--accent); z-index: 120; border-radius: 0 3px 3px 0; }
 
 .slide {
   position: absolute; inset: 0; font-size: clamp(1rem, 1.42vw, 1.45rem);
@@ -343,7 +342,7 @@ h1.cover-title { font-size: clamp(2.5rem, 5.6vw, 4.6rem); line-height: 1.04; max
 @media print {
   html { font-size: 90%; }
   body, #stage { position: static !important; height: auto !important; overflow: visible !important; background: var(--paper) !important; }
-  #stage::before, #progress { display: none !important; }
+  #stage::before { display: none !important; }
   .slide {
     display: block !important; position: static !important; inset: auto !important; font-size: 1rem;
     opacity: 1 !important; transform: none !important; pointer-events: none; height: auto !important; min-height: 0 !important;
@@ -410,7 +409,6 @@ h1.cover-title { font-size: clamp(2.5rem, 5.6vw, 4.6rem); line-height: 1.04; max
 </head>
 <body>
 
-<div id="progress"></div>
 <div id="stage">
 
   <!-- SLIDES:START — replace everything between START and END with real slides.
@@ -799,14 +797,5 @@ h1.cover-title { font-size: clamp(2.5rem, 5.6vw, 4.6rem); line-height: 1.04; max
   })();
 </script>
 
-
-<script>
-  // Progress bar: follows the slide counter text. Additive; does not touch navigation.
-  (function () {
-    var bar = document.getElementById('progress'), c = document.getElementById('slide-counter');
-    function sync() { var m = /(\d+)\s*\/\s*(\d+)/.exec(c.textContent); if (m) bar.style.width = (100 * m[1] / m[2]) + '%'; }
-    new MutationObserver(sync).observe(c, { childList: true, characterData: true, subtree: true }); sync();
-  })();
-</script>
 </body>
 </html>
