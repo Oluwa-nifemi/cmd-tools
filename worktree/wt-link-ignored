@@ -83,13 +83,21 @@ for pattern in ${=WT_LINK_IGNORED}; do
 
     if [[ -e "$target_path" || -L "$target_path" ]]; then
       # Codex setup is best-effort glue. It runs before the agent starts, so a
-      # stale tracked AGENTS.md, copied .codex directory, or partial local/
-      # directory should never abort the whole worktree. If the path is not
-      # already the intended link/hardlink, remove it and recreate it from the
-      # main worktree. This can dirty the disposable worktree, but that is less
-      # surprising than losing repo-local instructions, skills, or local notes.
+      # stale tracked .codex directory or partial local/ directory should never
+      # abort the whole worktree. If the path is not already the intended
+      # link/hardlink, remove it and recreate it from the main worktree. This
+      # can dirty the disposable worktree, but that is less surprising than
+      # losing repo-local instructions, skills, or local notes.
       if [[ "$target_path" -ef "$match" ]] ||
          [[ "$(readlink "$target_path" 2>/dev/null || true)" == "$match" ]]; then
+        continue
+      fi
+
+      # AGENTS.md is the exception: a worktree that already has one owns it.
+      # Replacing it swaps that worktree's instructions for the main worktree's,
+      # and the symlink keeps doing so on every setup run.
+      if [[ "${relative_path:t}" == "AGENTS.md" ]]; then
+        echo "wt-link-ignored: keeping this worktree's AGENTS.md (not linked from main worktree)" >&2
         continue
       fi
 
@@ -106,7 +114,7 @@ for pattern in ${=WT_LINK_IGNORED}; do
       continue
     fi
 
-    if [[ -d "$match" || "$relative_path" == "AGENTS.md" ]]; then
+    if [[ -d "$match" || "${relative_path:t}" == "AGENTS.md" ]]; then
       ln -s "$match" "$target_path" || {
         warn "could not symlink: $relative_path"
         failures+=1
