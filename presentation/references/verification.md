@@ -17,9 +17,12 @@ python3 scripts/presentation_artifact.py verify \
 ```
 
 Browser verification uses `agent-browser` at 1440×900 and 1263×863. It writes
-individual screenshots, a contact sheet, diagnostics JSON, and interaction
-evidence to `<artifact-stem>.verification/`. It fails on measurable rendering
-or interaction defects.
+individual screenshots, `contact-sheet.html`, `contact-sheet.png`, diagnostics
+JSON, and interaction evidence to `<artifact-stem>.verification/`. Each run
+regenerates both contact sheets, including runs that find defects. If image
+capture fails, verification fails and removes the stale or partial image;
+inspect the HTML and diagnostics instead. Verification also fails on measurable
+rendering or interaction defects.
 
 Deck checks run the two viewports and interactions in isolated parallel browser
 sessions. They batch commands and disable animation for capture. They keep

@@ -17,6 +17,29 @@ VERIFY_DECK = MODULE.verify_deck
 
 
 class VerifyTests(unittest.TestCase):
+    def test_deck_cover_uses_class_tokens(self) -> None:
+        for section in (
+            '<section class="slide cover visual-refresh"></section>',
+            "<section data-title='Cover' class='visual-refresh cover slide'></section>",
+            '<SECTION class="cover\tslide"></SECTION>',
+        ):
+            with self.subTest(section=section):
+                text = f'<html><head></head><body>{section}</body></html>'
+                self.assertEqual(MODULE.structural_failures("deck", text), [])
+
+    def test_deck_requires_one_real_cover_slide(self) -> None:
+        for content, count in (
+            ('<!-- <section class="slide cover"></section> -->', 0),
+            ('<section class="slideshow cover"></section>', 0),
+            ('<section class="cover"></section>', 0),
+            ('<section class="slide cover"></section>'
+             '<section class="cover slide extra"></section>', 2),
+        ):
+            with self.subTest(content=content):
+                text = f'<html><head></head><body>{content}</body></html>'
+                self.assertIn(f"exactly one cover slide, found {count}",
+                              MODULE.structural_failures("deck", text))
+
     def test_page_requires_landscape_print_orientation(self) -> None:
         portrait = """<!doctype html><html><head><base target="_blank">
 <style>@page { size: auto; } @media print {}</style></head><body>
@@ -282,7 +305,77 @@ class BrowserBatchTests(unittest.TestCase):
             MODULE.browser_batch("/browser", "test", [["open", "file:///deck.html"]])
 
 
+class ContactSheetTests(unittest.TestCase):
+    def test_verification_refreshes_contact_image_even_when_deck_fails(self) -> None:
+        for broken in (False, True):
+            with self.subTest(broken=broken), tempfile.TemporaryDirectory() as directory:
+                output = Path(directory) / "deck.html"
+                output.write_text('<html><head></head><body><section class="slide cover"></section></body></html>')
+                bundle = Path(directory) / "evidence"
+                bundle.mkdir()
+                image = bundle / "contact-sheet.png"
+                image.write_bytes(b"stale image")
+
+                def deck(_browser, _session, _url, _bundle, _screenshots, diagnostics,
+                         failures, *_args, **_kwargs):
+                    self.assertFalse(image.exists())
+                    diagnostics.append({"slide": 1, "viewport": "1440x900"})
+                    if broken:
+                        failures.append("slide 1: clipped content")
+
+                def browse(command, **_kwargs):
+                    if "screenshot" in command:
+                        if broken:
+                            self.assertIn("clipped content", (bundle / "contact-sheet.html").read_text())
+                        Path(command[-1]).write_bytes(b"fresh image")
+                    return ""
+
+                with patch.object(MODULE, "lint"), \
+                     patch.object(MODULE.shutil, "which", return_value="/browser"), \
+                     patch.object(MODULE, "verify_deck", side_effect=deck), \
+                     patch.object(MODULE, "run_browser", side_effect=browse):
+                    if broken:
+                        with self.assertRaisesRegex(ValueError, "clipped content"):
+                            MODULE.verify("deck", output, bundle_dir=bundle)
+                    else:
+                        MODULE.verify("deck", output, bundle_dir=bundle)
+                self.assertEqual(image.read_bytes(), b"fresh image")
+
+    def test_contact_capture_failure_removes_stale_or_partial_image(self) -> None:
+        for error in (OSError("launch failed"), subprocess.TimeoutExpired(["screenshot"], 60)):
+            with self.subTest(error=type(error).__name__), tempfile.TemporaryDirectory() as directory:
+                output = Path(directory) / "deck.html"
+                output.write_text('<section class="slide cover"></section>')
+                bundle = Path(directory) / "evidence"
+                bundle.mkdir()
+                image = bundle / "contact-sheet.png"
+                image.write_bytes(b"stale image")
+
+                def browse(command, **_kwargs):
+                    if command[-1] != "close":
+                        image.write_bytes(b"partial image")
+                        raise error
+                    return ""
+
+                with patch.object(MODULE, "lint"), \
+                     patch.object(MODULE.shutil, "which", return_value="/browser"), \
+                     patch.object(MODULE, "verify_deck"), \
+                     patch.object(MODULE, "run_browser", side_effect=browse) as browser:
+                    with self.assertRaisesRegex(ValueError, "contact sheet capture failed"):
+                        MODULE.verify("deck", output, bundle_dir=bundle)
+                self.assertFalse(image.exists())
+                self.assertEqual(browser.call_args_list[-1].args[0][-1], "close")
+                report = json.loads((bundle / "diagnostics.json").read_text())
+                self.assertTrue(any("contact sheet capture failed" in failure for failure in report["failures"]))
+                self.assertIn("contact sheet capture failed", (bundle / "contact-sheet.html").read_text())
+
+
 class BrowserEvidenceTests(unittest.TestCase):
+    def setUp(self) -> None:
+        patcher = patch.object(MODULE, "render_contact_sheet")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     @patch.object(MODULE, "lint")
     @patch.object(MODULE.shutil, "which", return_value="/browser")
     def test_initial_failure_still_writes_evidence_and_closes(self, _which: Mock, _lint: Mock) -> None:
@@ -364,7 +457,8 @@ class DeckBrowserRegressionTests(unittest.TestCase):
         self.output.write_text('<button data-verify-target="#modal">Open</button>')
         self.bundle = Path(directory.name) / "evidence"
         self.metadata = {"count": 3, "controls": []}
-        for target, kwargs in (("lint", {}), ("run_browser", {"side_effect": self.browse})):
+        for target, kwargs in (("lint", {}), ("run_browser", {"side_effect": self.browse}),
+                               ("render_contact_sheet", {})):
             patcher = patch.object(MODULE, target, **kwargs)
             patcher.start()
             self.addCleanup(patcher.stop)

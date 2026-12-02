@@ -78,6 +78,8 @@ class ArtifactHTMLParser(HTMLParser):
         self.visible_text: list[str] = []
         self.ids: list[str] = []
         self.verify_controls = 0
+        self.slide_count = 0
+        self.cover_count = 0
         self._hidden_depth = 0
         self.chapters: list[dict] = []
         self.stray_details = 0
@@ -98,6 +100,10 @@ class ArtifactHTMLParser(HTMLParser):
         if tag in {"script", "style"}:
             self._hidden_depth += 1
         classes = (attrs_dict.get("class") or "").split()
+        if tag == "section" and "slide" in classes:
+            self.slide_count += 1
+            if "cover" in classes:
+                self.cover_count += 1
         if attrs_dict.get("data-open-node"):
             self.openers.append(attrs_dict["data-open-node"] or "")
         if tag in VOID_TAGS:
@@ -196,12 +202,10 @@ def structural_failures(format_name: str, text: str) -> list[str]:
         failures.append("no browser-visible template instructions")
 
     if format_name == "deck":
-        slide_count = text.count('<section class="slide')
-        cover_count = text.count('<section class="slide cover"')
-        if slide_count < 1:
+        if parser.slide_count < 1:
             failures.append("at least one deck slide")
-        if cover_count != 1:
-            failures.append(f"exactly one cover slide, found {cover_count}")
+        if parser.cover_count != 1:
+            failures.append(f"exactly one cover slide, found {parser.cover_count}")
         if any(token in text for token in ("<details", "details-toggle", "details-panel")):
             failures.append("deck content must not use details or legacy details panels")
     elif format_name == "interactive":
@@ -595,6 +599,27 @@ def write_contact_sheet(bundle: Path, screenshots: list[Path], report: dict) -> 
     return contact
 
 
+def render_contact_sheet(agent_browser: str, contact: Path) -> None:
+    image = contact.with_suffix(".png")
+    session = f"presentation-verify-contact-{uuid4().hex[:12]}"
+    try:
+        try:
+            run_browser(browser_command(agent_browser, session, "open", contact.as_uri()))
+            run_browser(browser_command(agent_browser, session, "set", "viewport", "1440", "900"))
+            run_browser(browser_command(
+                agent_browser, session, "eval",
+                "Promise.all([...document.images].map(image => image.decode()))",
+            ))
+            run_browser(browser_command(agent_browser, session, "screenshot", "--full", str(image)))
+            if not image.is_file() or image.stat().st_size == 0:
+                raise ValueError("contact sheet image was not written")
+        finally:
+            run_browser(browser_command(agent_browser, session, "close"))
+    except (ValueError, OSError, subprocess.SubprocessError):
+        image.unlink(missing_ok=True)
+        raise
+
+
 def browser_batch(agent_browser: str, session: str, commands: list[list[str]]) -> list[dict]:
     # JSON stdin preserves JavaScript quotes; batch's shell-style arguments do not.
     result = subprocess.run(
@@ -800,6 +825,8 @@ def verify(format_name: str, output: Path, *, bundle_dir: Path | None = None,
     started = time.perf_counter()
     bundle = (bundle_dir or output.with_name(f"{output.stem}.verification")).resolve()
     bundle.mkdir(parents=True, exist_ok=True)
+    # A failed rerun must not leave an image from the previous verification.
+    (bundle / "contact-sheet.png").unlink(missing_ok=True)
     page_url = output.resolve().as_uri() + f"?verify={uuid4().hex}"
     session = f"presentation-verify-{uuid4().hex[:12]}"
     screenshots: list[Path] = []
@@ -879,6 +906,13 @@ def verify(format_name: str, output: Path, *, bundle_dir: Path | None = None,
               "screenshots": [path.name for path in screenshots]}
     (bundle / "diagnostics.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
     contact = write_contact_sheet(bundle, screenshots, report)
+    try:
+        render_contact_sheet(agent_browser, contact)
+    except (ValueError, OSError, subprocess.SubprocessError) as error:
+        detail = getattr(error, "stderr", None) or str(error)
+        failures.append("contact sheet capture failed: " + str(detail)[:500])
+        (bundle / "diagnostics.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
+        write_contact_sheet(bundle, screenshots, report)
     if failures:
         raise ValueError("Browser verification failed:\n- " + "\n- ".join(failures) + f"\nEvidence: {contact}")
     scope = " (partial check)" if slides is not None or skip_interactions else ""

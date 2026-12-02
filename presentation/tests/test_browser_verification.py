@@ -70,6 +70,9 @@ class BrowserVerificationTests(unittest.TestCase):
         self.bundle = Path(self.directory.name) / "verification"
 
     def run_verifier(self, format_name: str, *, healthy: bool, extra: tuple = ()) -> dict:
+        self.bundle.mkdir(parents=True, exist_ok=True)
+        contact_image = self.bundle / "contact-sheet.png"
+        contact_image.write_bytes(b"stale contact sheet")
         started = time.time()
         result = subprocess.run(
             [sys.executable, str(SCRIPT), "verify", "--format", format_name,
@@ -92,7 +95,8 @@ class BrowserVerificationTests(unittest.TestCase):
         contact = self.bundle / "contact-sheet.html"
         contact_text = contact.read_text(encoding="utf-8")
         self.assertEqual(contact_text.count('<img '), len(report["screenshots"]))
-        for path in [report_path, contact, *(self.bundle / name for name in report["screenshots"])]:
+        for path in [report_path, contact, contact_image,
+                     *(self.bundle / name for name in report["screenshots"])]:
             with self.subTest(evidence=path.name):
                 self.assertGreater(path.stat().st_size, 0)
                 self.assertGreaterEqual(path.stat().st_mtime, started - 1)
@@ -100,7 +104,8 @@ class BrowserVerificationTests(unittest.TestCase):
                 if path.suffix == ".png":
                     with path.open("rb") as image:
                         self.assertEqual(image.read(8), b"\x89PNG\r\n\x1a\n")
-                    self.assertIn(path.name, contact_text)
+                    if path != contact_image:
+                        self.assertIn(path.name, contact_text)
         if not healthy:
             self.assertIn("Browser verification failed", result.stderr)
             self.assertIn(str(contact), result.stderr)
@@ -114,7 +119,7 @@ class BrowserVerificationTests(unittest.TestCase):
             self.output.write_text(text.replace(old, new, 1), encoding="utf-8")
 
     def test_healthy_deck_checks_both_contents_buttons(self) -> None:
-        self.deck()
+        self.deck('class="slide cover"', 'class="visual-refresh cover slide"')
         report = self.run_verifier("deck", healthy=True)
         self.assertEqual(len(report["diagnostics"]), 4)
         self.assertEqual(len(report["screenshots"]), 6)
