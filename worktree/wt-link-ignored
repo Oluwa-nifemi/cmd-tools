@@ -131,6 +131,78 @@ for pattern in ${=WT_LINK_IGNORED}; do
   done
 done
 
+seed_clojure_lsp() (
+  local source=${main_worktree:A} destination=${current_worktree:A}
+  local cache=.lsp/.cache/db.transit.json launcher=${commands[clojure-lsp]:-}
+  [[ -f "$source/$cache" && ! -e "$cache" && ! -L "$cache" && -n "$launcher" ]] || return 0
+  local jar="${launcher:A:h:h}/libexec/clojure-lsp-standalone.jar"
+  [[ -f "$jar" && ! -L .lsp && ! -L .lsp/.cache && ! -L .clj-kondo && ! -L .clj-kondo/imports ]] || return 0
+  if [[ -d "$source/.clj-kondo/imports" ]]; then
+    rsync -a --ignore-existing "$source/.clj-kondo/imports/" .clj-kondo/imports/ || return 0
+  fi
+  local hashes
+  hashes=$(LSP_SEED_SOURCE="$source" LSP_SEED_DESTINATION="$destination" java -cp "$jar" clojure.main -e '
+    (require (quote clj-kondo.core) (quote clojure-lsp.config))
+    (doseq [variable ["LSP_SEED_SOURCE" "LSP_SEED_DESTINATION"]]
+      (println (clj-kondo.core/config-hash
+                 (clj-kondo.core/resolve-config
+                   (clojure.java.io/file (System/getenv variable) ".clj-kondo")))))
+    ;; clojure-lsp merges the project config once per parent directory, so this
+    ;; hash depends on the worktree depth and must be recomputed for the destination.
+    (println (clojure-lsp.config/settings-hash
+               (clojure-lsp.config/resolve-for-root
+                 (str "file://" (System/getenv "LSP_SEED_DESTINATION")))))') || return 0
+  python3 - "$source" "$destination" "$cache" "$hashes" <<'PY'
+import filecmp
+import os
+import re
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+source, destination, cache = map(Path, sys.argv[1:4])
+old_hash, new_hash, settings_hash = sys.argv[4].encode().split()
+data = (source / cache).read_bytes()
+hash_field = b'"~:kondo-config-hash","' + old_hash + b'"'
+if data.count(hash_field) != 1:
+    sys.exit(0)
+data, settings_fields = re.subn(rb'"~:settings-hash","[0-9a-f]+"', b'"~:settings-hash","' + settings_hash + b'"', data)
+if settings_fields != 1:
+    sys.exit(0)
+
+source_path, destination_path = map(os.fsencode, (source, destination))
+if any(re.search(rb'[^a-zA-Z0-9_./ -]', path) for path in (source_path, destination_path)):
+    sys.exit(0)
+root_field = b'"~:project-root","' + source_path + b'"'
+if root_field not in data:
+    sys.exit(0)
+data = data.replace(hash_field, b'"~:kondo-config-hash","' + new_hash + b'"')
+data = re.sub(re.escape(source_path) + rb'(?=[/"])', lambda _: destination_path, data)
+
+for name in subprocess.check_output(['git', 'ls-files', '-z']).split(b'\0'):
+    if not name or not name.endswith((b'.clj', b'.cljs', b'.cljc', b'.cljd', b'.edn', b'.java')):
+        continue
+    origin = source / os.fsdecode(name)
+    target = destination / os.fsdecode(name)
+    if origin.is_symlink() or target.is_symlink() or not origin.is_file() or not target.is_file():
+        continue
+    if filecmp.cmp(origin, target, shallow=False):
+        metadata = target.stat()
+        os.utime(target, ns=(metadata.st_atime_ns, origin.stat().st_mtime_ns))
+
+cache.parent.mkdir(parents=True, exist_ok=True)
+with tempfile.NamedTemporaryFile(dir=cache.parent) as temporary:
+    temporary.write(data)
+    temporary.flush()
+    os.link(temporary.name, cache)
+PY
+)
+
+if [[ "${WT_SEED_CLOJURE_LSP:-1}" == 1 ]]; then
+  seed_clojure_lsp >/dev/null 2>&1 || true
+fi
+
 if (( symlink_fallbacks > 0 )); then
   echo "wt-link-ignored: ${symlink_fallbacks} path(s) symlinked instead of hard-linked (caller cannot link into the main worktree; not fatal)" >&2
 fi
