@@ -14,6 +14,8 @@ A shell function for creating and managing git worktrees with minimal friction. 
 
 Files are **hard-linked** (same inode), so edits in any worktree are visible everywhere. This is intentional — these are shared config files. Directories in the glob list get **symlinked** (macOS can't hard-link directories).
 
+`AGENTS.md` is the one exception to the replace rule. A worktree that already has its own `AGENTS.md` keeps it: setup skips the path and says so on stderr. Overwriting swapped that worktree's instructions for the main worktree's, and the symlink did it again on every setup run. When the worktree has no `AGENTS.md`, the main worktree's copy is still linked in.
+
 A hard link is also refused when the caller cannot write through the *source* directory — a sandboxed setup hook (Codex `workspace-write`, an agent seatbelt) or a TCC-restricted process gets `EPERM` from `ln` while `ln -s` still works. Both `wt create` and `wt-link-ignored` therefore fall back to a **symlink** and say so on stderr; the file is still shared with the main worktree. They report a non-zero status only when a path could not be linked at all, because a setup hook that reports success with missing `.env`/`CLAUDE.local.md` is worse than a loud failure.
 
 Linking uses `find ... -prune` rather than a zsh `**/` glob. This matters on large
@@ -151,12 +153,12 @@ worktree; otherwise it falls back to the numbered list.
 
 Branch names like `feat/api` create nested directory structures under the worktrees dir. `wt switch`, `wt clean`, and `wt rename` all handle these correctly — the full branch name (including slashes) is preserved.
 
-## Usage from Claude Code
+## Usage from coding agents
 
-`wt` is a shell function, not in Claude's PATH — but it can be sourced directly in a Bash tool call:
+`wt` is a zsh function (it uses zsh-only syntax and fails if sourced from `bash`). Run it through `/bin/zsh`:
 
 ```bash
-source /Users/Oluwanifemi/Documents/work/cmd-tools/worktree/wt && wt create feat/my-branch
+/bin/zsh -c 'source "$HOME/Documents/work/cmd-tools/worktree/wt" && wt create feat/my-branch'
 ```
 
-The `cd` at the end of `wt create` has no effect on Claude's working directory (subshell), but the worktree is created correctly at `WT_WORKTREES_DIR/<repo-name>/<branch-name>`. The `CLAUDE.local.md` glob error is harmless when the file doesn't exist.
+The `cd` at the end of `wt create` has no effect on the caller's working directory (subshell), but the worktree is created correctly at `WT_WORKTREES_DIR/<repo-name>/<branch-name>`. The `CLAUDE.local.md` glob error is harmless when the file doesn't exist.
