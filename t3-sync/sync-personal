@@ -21,8 +21,11 @@ preflight() {
   git -C "$ROOT" log --oneline HEAD.."$TARGET"
 }
 
-# A T3-hosted agent must finish its turn before Personal can quit. Terminal owns the
-# actual run, so stopping Personal cannot terminate the merge/build/launch command.
+# Terminal owns the actual run, so stopping Personal cannot terminate the
+# merge/build/launch command. Quitting does not throw work away: the server marks
+# in-flight runs on shutdown and continues them on the next launch
+# (`continueThreadsAfterServerUpdate`, on by default). A thread parked on an
+# approval or input prompt does not continue, so check for those before firing.
 case "${1:-}" in
   --help|-h) echo 'Usage: t3d-sync [--dry-run]  (committed Draft → main, build, restart)'; exit 0 ;;
   ''|--dry-run|--run) ;;
@@ -33,22 +36,10 @@ if [[ "${1:-}" != --run ]]; then
   [[ "${1:-}" != --dry-run ]] || exit 0
   export T3_SYNC_ROOT="$ROOT" T3_SYNC_LOCAL="$LOCAL" T3_SYNC_REF="$TARGET"
   /opt/homebrew/bin/python3 - "$SELF" "$ROOT" "$LOCAL" "$TARGET" <<'PY'
-import json,os,shlex,subprocess,sys,tempfile
+import json,shlex,subprocess,sys
 script,root,local,target=sys.argv[1:]
-url=os.environ.get('T3_MCP_URL');token=os.environ.get('T3_MCP_BEARER_TOKEN')
-if not url or not token:
-    raise SystemExit('Run sync from a Personal agent with T3 MCP access. No database polling fallback is allowed.')
-# Terminal does not inherit the agent environment. Hand off credentials privately,
-# never as command arguments or Terminal scrollback; the child removes the file.
-fd,config=tempfile.mkstemp(prefix='t3-sync-mcp-',suffix='.json')
-with os.fdopen(fd,'w') as stream:
-    json.dump({'url':url,'token':token},stream)
-cmd=' '.join(shlex.quote(x) for x in ['env','T3_SYNC_ROOT='+root,'T3_SYNC_LOCAL='+local,'T3_SYNC_REF='+target,'T3_SYNC_MCP_CONFIG='+config,script,'--run'])
-try:
-    subprocess.run(['osascript','-e','tell application "Terminal" to do script '+json.dumps(cmd)],check=True)
-except BaseException:
-    os.unlink(config)
-    raise
+cmd=' '.join(shlex.quote(x) for x in ['env','T3_SYNC_ROOT='+root,'T3_SYNC_LOCAL='+local,'T3_SYNC_REF='+target,script,'--run'])
+subprocess.run(['osascript','-e','tell application "Terminal" to do script '+json.dumps(cmd)],check=True)
 PY
   echo 'Queued in Terminal. Only the pinned Draft commit will be merged; Draft working edits are ignored.'
   exit 0
@@ -58,11 +49,6 @@ preflight
 BACKUP="$LOCAL/backups/git-sync-$(date -u +%Y%m%dT%H%M%SZ)"
 mkdir -p "$BACKUP"; chmod 700 "$BACKUP"
 exec > >(tee -a "$BACKUP/sync.log") 2>&1
-[[ -f "${T3_SYNC_MCP_CONFIG:-}" ]] || { echo 'Missing private T3 MCP connection file.' >&2; exit 1; }
-trap 'rm -f "$T3_SYNC_MCP_CONFIG"' EXIT
-python3 "$(dirname "$SELF")/wait-idle.py" "$T3_SYNC_MCP_CONFIG"
-rm -f "$T3_SYNC_MCP_CONFIG"
-preflight                         # Do not merge a changed/dirty checkout after waiting.
 git -C "$ROOT" rev-parse HEAD > "$BACKUP/main-before.txt"
 # Main is the tested release line. Any conflict resolution belongs in Draft.
 # Fast-forward only means the built tree is exactly the commit that was demoed.
@@ -96,7 +82,7 @@ for path in apps/desktop/dist-electron apps/server/dist apps/web/dist; do
 done
 cd "$ROOT"
 # Build only after shutdown. On build failure restore binaries, never the profile.
-if ! /opt/homebrew/bin/rtk proxy node_modules/.bin/vp run build:desktop; then
+if ! node_modules/.bin/vp run build:desktop; then
   for path in apps/desktop/dist-electron apps/server/dist apps/web/dist; do
     rm -rf "$ROOT/$path"; cp -R "$BACKUP/$path" "$ROOT/$path"
   done
@@ -108,4 +94,4 @@ ls -1dt "$LOCAL"/backups/git-sync-* 2>/dev/null | tail -n +3 | while IFS= read -
 done
 unset ELECTRON_RUN_AS_NODE VITE_DEV_SERVER_URL
 export T3CODE_PORT=3773
-exec /opt/homebrew/bin/rtk proxy node "$LOCAL/launch-personal.mjs"
+exec node "$LOCAL/launch-personal.mjs"
