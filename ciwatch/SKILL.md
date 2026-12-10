@@ -1,6 +1,6 @@
 ---
 name: cw
-description: Watch a GitHub Actions run by repo + workflow name. Resolves the latest run of a named workflow on the current (or given) branch and tails it via `gh run watch`.
+description: Watch a GitHub Actions run by repo + workflow name. Resolves the latest run of a named workflow on the current (or given) branch and detaches by default to tail it via `gh run watch` (pass `--fg` to stay attached, e.g. in T3 background terminals).
 user-invocable: false
 ---
 
@@ -14,9 +14,15 @@ A standalone bash script that wraps `gh run watch` with workflow-name resolution
 2. Resolves the workflow: case-insensitive substring match against `gh workflow list`. If multiple match, prints them and exits non-zero.
 3. Resolves the branch: `-b <branch>` flag, or current git branch.
 4. Fetches the latest run for that workflow + branch via `gh run list`.
-5. Tails it via `gh run watch --exit-status` and notifies via `terminal-notifier`.
+5. Detaches into the background by default (logging to `${CW_STATE_DIR:-/tmp/cw-state}/cw-*.log`, printing the PID and run URL, and exiting `0`), then tails the run via `gh run watch --exit-status` and notifies via `terminal-notifier`. Pass `--fg` to stay attached in the foreground and exit with the run's status.
 
-It also accepts a full GitHub Actions run URL or a bare numeric run ID for backward compatibility.
+It also accepts a full GitHub Actions run URL or a bare numeric run ID for backward compatibility (both also detach by default unless `--fg` is passed).
+
+## Foreground mode (`--fg`) — required in T3 background terminals
+
+`cw` detaches by default after resolving the run, so the launcher process exits `0` immediately. When running `cw` inside `t3_terminal_start` (or any wrapper waiting for process exit and completion notices), **always pass `--fg`** so the terminal stays alive until CI finishes and exits with the run's exit code.
+
+Without `--fg`, check detached watchers with `cw --status` (and clear them with `cw --clear-status`).
 
 ## Setup
 
@@ -35,8 +41,12 @@ cw py ai_agents              # latest run of workflow matching "ai_agents" in py
 cw api deploy -b main        # latest "deploy" workflow run on main
 cw front ci                  # latest CI Checks run on current branch in front alias
 cw                           # (inside a git repo) requires action arg, infers repo
-cw https://github.com/.../runs/123   # legacy: watch by URL
-cw 12345                     # legacy: watch by run id (repo inferred from cwd)
+cw https://github.com/.../runs/123        # watch by URL (detaches by default)
+cw 12345                                  # watch by run id (repo inferred from cwd; detaches by default)
+cw --fg py ai_agents                      # stay attached in foreground (required in T3 background terminals)
+cw --fg https://github.com/.../runs/123   # watch by URL in foreground
+cw --status                               # list background and recent runs
+cw --clear-status                         # clear tracked run state
 ```
 
 ## Requirements
