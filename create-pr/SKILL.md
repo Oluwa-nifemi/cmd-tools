@@ -1,11 +1,18 @@
 ---
 name: create-pr
-description: Open a GitHub pull request with a focused, why-first description that matches the size of the change. Use when the user asks to create/open/raise a PR (draft or ready), to write or rewrite a PR description or body, or to push a branch and open a PR. 
+description: Open a GitHub pull request with a focused, why-first description written in first-person singular (I, not we). Use when the user asks to create/open/raise a PR (draft or ready), to write or rewrite a PR description or body, or to push a branch and open a PR.
 ---
 
 # Create PR
 
 Open a PR whose description explains why the change exists and what was built, in plain language. Write for a colleague skimming their review queue who wants to know the situation, the approach, and what the pieces are, without reading the diff first.
+
+## Modes
+
+- **Review (default):** `$create-pr` prepares the proposed title and full description, shows them in chat, and waits for explicit approval before committing, pushing, or creating the PR. For a stack, show every proposed title, base, and description together. Apply requested edits and show the revised text before publishing.
+- **Go:** `$create-pr --go` runs the same preparation and checks, then creates the PR without showing the proposed description or waiting for description approval. Required checks, permissions, and unresolved blockers still apply.
+
+These modes also apply when updating an existing PR description. Review mode previews the full replacement and waits for approval before updating GitHub. Go mode applies it directly. A request to write a description alone never authorizes commits, pushes, or PR creation.
 
 ## Non-negotiable rules
 
@@ -13,7 +20,7 @@ Open a PR whose description explains why the change exists and what was built, i
 2. **No slop.** No AI vocabulary (crucial, leverage, enhance, foster, utilize, facilitate, streamline, comprehensive, robust). No puffery, no sycophancy, no filler phrases ("in order to", "it is important to note"). No em dashes. Use periods or commas only. No synonym cycling. Prefer plain words. Say "use" not "utilize", "help" not "facilitate", "many" not "numerous".
 3. **No verification section.** Never add "Verification", "Testing", "Checks", or any passing-tests/lint/CI report. CI reports itself.
 4. **No out-of-scope section unless asked.** Omit "Out of scope", "Deferred", "Future work", "Follow-ups" unless the user explicitly asks, or scope was a genuinely contested decision a reviewer must know about.
-5. **Write like a person talking to a colleague.** Short, ordinary sentences. Say "we" and "I". Use the names the team says out loud. No literary constructions, no words picked to sound impressive. If you wouldn't say it at someone's desk, rewrite it.
+5. **Write like a person talking to a colleague.** Short, ordinary sentences. Use first-person singular: "I", "me", and "my", not "we", "us", or "our". Use the names the team says out loud. No literary constructions, no words picked to sound impressive. If you wouldn't say it at someone's desk, rewrite it.
 
 Also: no generated-by footers, no `Co-Authored-By` trailers, no emoji labels, and no self-praise.
 
@@ -21,13 +28,13 @@ Also: no generated-by footers, no `Co-Authored-By` trailers, no emoji labels, an
 
 A good PR description starts with the situation and approach. Explain what exists today, why that is a problem, and how the PR addresses it. This opening should stand on its own. Do not state the problem, add a label, and then restart with "This PR fixes that case."
 
-Follow the opening with concrete bullets when they help a reviewer understand what was built. Do not add a heading or label just to introduce the bullets. Each bullet is one short line that names a piece at the level a teammate would say out loud. Say what it is, not how it works. Leave out function names, header names, status codes, state transitions, and config values unless the reviewer must act on them. If a bullet needs a second sentence, it is too detailed. Use prose when the change is one cohesive thing that does not need a list.
+Follow the opening with concrete bullets when they help a reviewer understand what was built. Do not add a heading or label just to introduce the bullets. Each bullet is one short line that names a piece at the level a teammate would say out loud. Say what it is, not how it works. Leave out function names, header names, status codes, state transitions, and config values unless the reviewer must act on them. Keep each bullet focused on one useful idea. Use prose when the change is one cohesive thing that does not need a list.
 
-If a reviewer would get something wrong without being told (a tradeoff, a surprising decision, something that looks wrong but isn't, a dependency on other work), mention it in one sentence. Mention at most two such things. A harmless behavior change that the diff already shows does not count. If nothing like that applies, stop after the two parts above.
+Include tradeoffs, surprising decisions, and dependencies when the reviewer needs them to understand or act on the change. A harmless behavior change that the diff already shows does not count. If nothing like that applies, stop after the two parts above.
 
 Do not mention that a PR is stacked on another PR. GitHub already shows the base branch.
 
-Size the description to the number of ideas, not the number of files. A one-line fix gets one or two sentences. By default, write an opening of two or three sentences and at most four bullets, even for a large PR. Go past this only when the user asks for more detail.
+Size the description to the ideas a reviewer needs, not the file count. Keep small changes brief. Include enough context to review larger changes without forcing a fixed sentence or bullet count.
 
 Add sections only when the PR contains distinct concerns that are easier to review separately. Use short bold labels, not Markdown headings. Do not add generic labels such as **What changed**. Separate main behavior, shared infrastructure, and local tooling only when the split improves the description. It is fine to fold them together.
 
@@ -42,15 +49,15 @@ This is what a PR description should look like when there are several distinct p
 > Workers need a real harness that can continue Pi sessions and expose each turn through the shared agent contract. I added the following things
 >
 > - The config for the Pi harness with all the general config stuff and the run logic
-> - A model map from our litellm tags to the pi config so we get accurate cost and token window data
-> - A generic interface for tools and a pattern for adding new tools. We have transformers to convert our generic tools to whatever format current and future harnesses need
+> - A model map from the litellm tags to the pi config for accurate cost and token window data
+> - A generic interface for tools and a pattern for adding new tools. I added transformers to convert the generic tools to whatever format current and future harnesses need
 > - Tests for the harness lifecycle and tool action mapping
 
 Note: it says why (workers need a real harness), then lists what was built at a useful level ("a model map from our litellm tags to the pi config" rather than "added models.ts"). Each bullet tells you what the piece does, not just that it exists.
 
 ### Example 2: infrastructure PR (context + bullets)
 
-> The control plane and worker need a real transport for AgentRequest and AgentEvent, not just the in-memory one used for tests. I set up a NATS event stream implementing our existing EventStream interface
+> The control plane and worker need a real transport for AgentRequest and AgentEvent, not just the in-memory one used for tests. I set up a NATS event stream implementing the existing EventStream interface
 >
 > - Publish and watch functions for both requests and events over the full session lifecycle. Each session subject gets .request and .event suffixes with their own durable consumers so the two directions don't get mixed
 > - The watch function returns an async iterator that validates incoming messages against the shared Zod schemas before yielding them. A message that fails validation is never acked so it stays available for redelivery
@@ -59,9 +66,9 @@ Note: it says why (workers need a real harness), then lists what was built at a 
 
 ### Example 3: small extraction
 
-> In HTTP we run this guard at the FastAPI middleware layer and we run it against the full history
+> In HTTP the guard runs at the FastAPI middleware layer against the full history
 >
-> For durable exec the worker picks up the job off of the queue then fetches the full replay log. That then has to run through this token guard as well to ensure we don't send more than the model can take
+> For durable exec the worker picks up the job off of the queue then fetches the full replay log. That then has to run through this token guard as well to stay within the model's token limit
 >
 > Instead of duplicating the logic across http and durable exec I moved it into a shared helper then used across both middlewares.
 
@@ -102,12 +109,13 @@ Before finalizing, scan for and fix:
 1. **Confirm authorization.** Never commit, push, or open a PR without an explicit request. "Create a PR" authorizes the whole chain; "write a PR description" does not authorize pushing.
 2. **Read the actual change:** `git diff <base>...HEAD`, `git log <base>..HEAD --oneline`, `git status --short`. Never write a description from memory of the conversation.
 3. **Find the why.** Check the linked ticket, commit messages, or ask. If the reason cannot be recovered, ask the user rather than inventing motivation or padding with what-narration.
-4. **Verify the base and remote branch.** Confirm the base (usually `main`) and that the branch's upstream is not the base itself. Push explicitly: `git push -u origin HEAD:<branch>`.
-5. **Stage deliberately.** Only files belonging to this change. Leave unrelated dirty files and user-added debug logging alone; mention them instead of reverting.
+4. **Verify the base and remote branch.** Confirm the base (usually `main`) and that the branch's upstream is not the base itself. Do not push yet.
+5. **Select the change deliberately.** Identify only files belonging to this change. Leave unrelated dirty files and user-added debug logging alone; mention them instead of reverting. In review mode, do not commit before description approval.
 6. **Write the body to a temp file** — `mktemp -t pr-body` or `/tmp/pr-body-<branch>.md` — then pass `--body-file`. Use `/tmp` rather than the repo's `local/`. Create the file with `apply_patch` or a quoted heredoc (`<<'EOF'`). Never build it with `printf` or `echo` from a quoted string, because the shell runs backticks as commands and leaves `\n` as literal text.
-7. **Reread the body as rendered prose.** Confirm that it tells one connected story and that any bold sections separate distinct concerns. Remove generic or unnecessary labels before publishing. Then cut every sentence the reviewer would learn from the diff in under a minute.
-8. **Create it:** `gh pr create --draft --base <base> --title "<TICKET-123> <summary>" --body-file <path>`. Use `gh`, never a web/MCP route. Default to `--draft` unless the user says ready. In sandboxed environments request escalation up front.
-9. **Verify and report:** `gh pr view <n> --json number,isDraft,state,baseRefName,url,body`. Report the URL and draft state. Read the returned `body` and check it matches the file you wrote: no literal `\n`, no missing text where inline code should be, and bullets on separate lines. If it is wrong, fix the file and run `gh pr edit <n> --body-file <path>`.
+7. **Reread the body as rendered prose.** Confirm that it tells one connected story and that any bold sections separate distinct concerns. Remove generic or unnecessary labels before publishing. Remove repetition, but retain details the reviewer needs to understand the change or make a decision.
+8. **Apply the mode gate.** In review mode, show the proposed title, base, draft/ready state, and full description, then stop and wait for explicit approval. For a stack, preview all PRs together. Feedback alone is not publication approval. In go mode (`--go`), skip this preview and approval step, not the checks.
+9. **Publish after approval or in go mode.** Stage and commit only the selected change if needed and authorized. Push explicitly: `git push -u origin HEAD:<branch>`. Create with `gh pr create --draft --base <base> --title "<TICKET-123> <summary>" --body-file <path>`. Use `gh`, never a web/MCP route. Default to `--draft` unless the user says ready. For an existing description, use `gh pr edit <n> --body-file <path>` without unrelated commits or pushes. In sandboxed environments request escalation up front.
+10. **Verify and report:** `gh pr view <n> --json number,isDraft,state,baseRefName,url,body`. Report the URL and draft state. Read the returned `body` and check it matches the file you wrote: no literal `\n`, no missing text where inline code should be, and bullets on separate lines. If it is wrong, fix the file and run `gh pr edit <n> --body-file <path>`.
 
 ## After creating
 
