@@ -27,6 +27,9 @@ The coordinator MUST NOT do implementation, debugging, investigation, fixing, or
 - Committing reviewed work (staging + `git commit`, when authorized)
 - Creating and switching branches (lightweight git plumbing)
 - Verifying a doer's verdict with one read-only command when a report is implausible
+- Building the final presentation (deck, page, or interactive) with the `presentation` skill, after the units it summarises are complete. See [references/artifact.md](references/artifact.md).
+
+The presentation is the one exception to opaque routing. To build it, the coordinator reads the report bodies and sources the deck draws on. Why: the deck's narrative depends on the full run context, and the coordinator holds it. A delegated renderer would get only a lossy brief.
 
 If a sub-agent reports a failure, dispatch a fix agent or send the failure back to the original doer. Do not "quickly fix it yourself" when the fix needs diagnosis or judgment; the mechanical-edit exception above covers only changes with no design decision that one command proves. Why: the coordinator's context window is the scarcest resource in the run, and every log, file read, or test run in it displaces coordination. The habit also leads to scope creep.
 
