@@ -85,7 +85,7 @@ Read [references/analyst-brief.md](references/analyst-brief.md) and
 
 1. Run `scripts/digest.py`.
 2. Write `context.md` in the audit folder: what the groups are, what is already measured
-   and must be ignored, and the focus. Keep it under 40 lines.
+   and must be ignored, and the focus. Include only what analysts need to interpret the units fairly.
 3. Run `scripts/dispatch.py prepare --audit <dir> --context <dir>/context.md`.
 4. Spawn one sub-agent per brief file. One unit per agent, never several.
    - Model: a mid-size model or better. Record which model ran.
