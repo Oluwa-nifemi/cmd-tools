@@ -500,6 +500,8 @@ h1.cover-title { font-size: clamp(2.5rem, 5.6vw, 4.6rem); line-height: 1.04; max
     tocOverlay.addEventListener('click', function (e) { if (e.target === tocOverlay) tocOverlay.classList.remove('visible'); });
 
     document.addEventListener('keydown', function (e) {
+      var t = e.target;
+      if (t && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName))) return;
       if (e.key === 'ArrowRight' || e.key === ' ' || e.key === 'PageDown') { e.preventDefault(); next(); }
       else if (e.key === 'ArrowLeft' || e.key === 'PageUp') { e.preventDefault(); prev(); }
       else if (e.key === 'Escape') { tocOverlay.classList.remove('visible'); }
@@ -669,6 +671,9 @@ h1.cover-title { font-size: clamp(2.5rem, 5.6vw, 4.6rem); line-height: 1.04; max
       activeRange = null;
     }
     popupCancel.addEventListener('click', closePopup);
+    popupInput.addEventListener('keydown', function (e) {
+      if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); popupSave.click(); }
+    });
 
     function insertMarker(range) {
       try {
