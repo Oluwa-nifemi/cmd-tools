@@ -19,8 +19,9 @@
 #   gs track b1 b2 b3       → retroactively stack existing branches
 #   gs ls / gs log           → visualize the stack
 #   gs up / gs down          → navigate the stack
-#   gs restack               → manual rebase propagation (for when you
-#                              use raw git commands instead of gs commit)
+#   gs restack               → rebase the branches ABOVE this one (run it from the
+#                              branch you changed; a leaf has nothing above it)
+#   gs move --onto <parent>  → rebase this branch onto its parent's new tip
 #
 # This file is meant to grow over time. Keep commands as functions (cmd_*)
 # and add new ones to the dispatch table in main() at the bottom.
@@ -847,7 +848,9 @@ Commands:
   stack <branch>          Add a branch on top of the current one
   commit [-a] [-m msg]    Commit and auto-restack upstack
   restack [--all] [--autostash] [--continue|--abort]
-                          Rebase upstack branches (or entire stack)
+                          Rebase the branches ABOVE the current one. Never moves
+                          the current branch. --all walks every stack from trunk
+                          (use 'move --onto <parent>' to restack just this branch)
   status                  Show the active shared gs operation
   ls / list [--pr]        Show the stack tree (--pr fetches PR status)
   log [--pr]              Show stack tree with commit messages (--pr fetches PR status)
@@ -855,7 +858,8 @@ Commands:
   down [N]                Move down to parent branch
   top                     Jump to topmost branch in stack
   bottom                  Jump to bottommost branch (near trunk)
-  move --onto <branch>    Move current branch to a new parent
+  move --onto <branch>    Move current branch to a new parent. Passing its
+                          existing parent rebases just this branch onto it
   insert <name> --between <parent> <child>
                           Splice a new branch between an existing parent and child
   untrack [branch]        Remove branch from gs tracking

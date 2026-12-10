@@ -97,9 +97,9 @@ PR status badges: `[open]`, `[merged]`, `[closed]`. Dirty branches show a `*` ne
 |---------|-------------|
 | `gs track <b1> [b2] ... [--onto <branch>]` | Track existing branches as a stack and auto-restack them |
 | `gs stack <branch>` | Add a branch on top of the current one |
-| `gs restack [--all] [--autostash] [--continue|--abort]` | Rebase upstack across linked worktrees. Continue or abort from any worktree |
+| `gs restack [--all] [--autostash] [--continue|--abort]` | Rebase the branches **above** the current one. Never moves the current branch. `--all` starts from trunk and walks every tracked stack. Continue or abort from any worktree |
 | `gs status` | Show the active shared operation and its executor worktree |
-| `gs move --onto <branch>` | Reparent current branch onto a different target |
+| `gs move --onto <branch>` | Reparent current branch onto a different target. Passing its existing parent rebases just this branch onto that parent's current tip |
 | `gs insert <name> --between <parent> <child>` | Splice a new branch between an existing parent and child (validates `<child>` is currently stacked on `<parent>`) |
 | `gs split <commit> <new-name>` | Split branch at a commit — rest becomes a new child branch |
 | `gs fold` | Squash-merge current branch into its parent and clean up |
@@ -120,13 +120,30 @@ PR status badges: `[open]`, `[merged]`, `[closed]`. Dirty branches show a `*` ne
 |------|-------------|
 | `gs --dry-run <command>` / `gs -n <command>` | Preview what would happen without changing anything. Works with `sync`, `land`, `fold`, `delete`. |
 
-## When to use `gs restack`
+## Where a restack starts
 
-`gs commit` auto-restacks for you. Use `gs restack` when you've used raw git commands (`git commit`, `git rebase`, `git amend`, etc.) and need to propagate changes manually.
+`gs restack` takes the **current branch** as its starting point and rebases the branches
+**above** it. It never moves the branch you are standing on. Run it from the branch you
+changed, and its children catch up. Run it from a leaf and there is nothing to do: it
+prints `restack complete` and changes nothing, which looks like success.
 
-If a restack hits a conflict, `gs` prints the executor worktree. Resolve and
-stage the files there. Then run `gs restack --continue` from any linked
-worktree. Use `gs restack --abort` to abort in the recorded executor.
+That distinction decides which command to reach for:
+
+| What you changed | Command | Where to stand |
+|---|---|---|
+| Committed on this branch with raw `git` | `gs restack` | this branch |
+| The branch you are on is behind its parent | `gs move --onto <parent>` | this branch |
+| Want every stack re-synced against trunk | `gs restack --all` | anywhere |
+
+`gs move --onto` with the branch's existing parent is the single-branch restack. It
+replays only your commits onto the parent's current tip and then restacks upstack, so it
+is safe on a mid-stack branch too.
+
+**`gs restack --all` walks every tracked stack in the repo, not just yours.** In a repo
+with other people's stacks, or stale branches of your own, it will rebase them and can
+stop on their conflicts. Prefer the two targeted forms above. If it does stop, the
+executor worktree is printed: resolve and stage there, then `gs restack --continue`. Use
+`gs restack --abort` to undo it, which is the right move when the conflict is not yours.
 
 ## Tab completion
 
@@ -140,6 +157,9 @@ Completes subcommands, tracked branch names, flags (`--all`, `--autostash`, `--c
 
 ## Sharp edges
 
+- **`gs restack` on a leaf reports success and does nothing.** It rebases only the branches above the starting point, so a leaf has no work to do. If a child branch looks unchanged after a restack, check that you ran it from the branch that actually changed, or use `gs move --onto <parent>` from the child.
+- **`gs restack --all` is repo-wide.** It walks every tracked branch from trunk, including other people's stacks and abandoned branches, and stops on the first conflict it cannot apply. In a shared repo or a worktree with old stacks around, use `gs restack` from the changed branch or `gs move --onto` instead.
+- **A raw `git commit` leaves children behind.** `gs commit` restacks upstack automatically; `git commit` does not, and nothing warns you. Either commit with `gs commit` or run `gs restack` from that branch before pushing.
 - **Scripting raw `git branch -f` after a rebase.** If you script branch updates yourself (e.g. `git rebase --onto X Y` followed by `git branch -f <branch> HEAD`), the `branch -f` is redundant and fails with `cannot force update the branch '<name>' used by worktree at <path>` for whichever branch is currently checked out — the rebase already moved that branch's ref in place. Drop the `branch -f` for the checked-out branch.
 - **Reshaping a file mid-stack can silently duplicate content.** If an earlier branch in the stack renames, splits, or moves sections out of a file (e.g. `docs/x.md` → `docs/x/a.md` + `docs/x/b.md`), a later branch's commit that still patches the *old* file can apply its diff against whichever file now matches the surrounding context — landing content in the wrong place instead of failing. `gs restack` doesn't detect this (git's patch application is doing the locally "correct" thing). After reorganizing a file's shape partway through a stack, diff the final state of that file across all descendant branches to confirm nothing landed twice.
 
