@@ -1,6 +1,6 @@
 ---
 name: repl-tools
-description: Evaluate Clojure code and run Clojure tests through a project-scoped nREPL using runrepl, runtests, startrepl, killrepl and repls. Use whenever the task involves a Clojure/Leiningen project REPL: evaluating forms, reloading namespaces, running clojure.test tests, starting or stopping the dev system ((go), (user/stop)), a stuck or stale or out-of-memory REPL, REPL memory use, or Postgres "connection slots" errors from dev systems. Make sure to use it even if the user only says "run this test", "check it in the REPL" or "restart the REPL", and prefer it over calling lein repl or clj-nrepl-eval directly. Not for ClojureScript browser REPLs, non-Clojure REPLs, or plain shell commands.
+description: 'Evaluate Clojure code and run Clojure tests through a project-scoped nREPL using runrepl, runtests, startrepl, killrepl and repls. Use whenever the task involves a Clojure/Leiningen project REPL: evaluating forms, reloading namespaces, running clojure.test tests, starting or stopping the dev system ((go), (user/stop)), a stuck or stale or out-of-memory REPL, REPL memory use, or Postgres "connection slots" errors from dev systems. Make sure to use it even if the user only says "run this test", "check it in the REPL" or "restart the REPL", and prefer it over calling lein repl or clj-nrepl-eval directly. Not for ClojureScript browser REPLs, non-Clojure REPLs, or plain shell commands.'
 ---
 
 # Project-scoped nREPL
