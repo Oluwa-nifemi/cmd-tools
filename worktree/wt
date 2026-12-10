@@ -791,6 +791,11 @@ _wt_link_ignored() {
       if [[ -n "$(git -C "$root" ls-files -- "$rel" 2>/dev/null | head -n1)" ]]; then
         continue
       fi
+      # A worktree that already has its own AGENTS.md keeps it. Linking over it
+      # swaps that worktree's instructions for the main worktree's.
+      if [[ "${rel:t}" == "AGENTS.md" ]] && [[ -e "$dest/$rel" || -L "$dest/$rel" ]]; then
+        continue
+      fi
       if ! mkdir -p "$dest/${rel:h}"; then
         echo "wt: warning: could not create parent directory for: $rel" >&2
         failures+=1
