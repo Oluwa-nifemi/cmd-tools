@@ -443,7 +443,7 @@ h1.cover-title { font-size: clamp(2.5rem, 5.6vw, 4.6rem); line-height: 1.04; max
 <button id="selection-comment-btn" class="selection-comment-btn">💬 Comment</button>
 <div id="comment-popup" class="comment-popup">
   <div class="comment-popup-quote" id="comment-popup-quote"></div>
-  <textarea id="comment-popup-input" placeholder="Your note on this…"></textarea>
+  <textarea id="comment-popup-input" placeholder="Your note on this… (Enter to save)"></textarea>
   <div class="comment-popup-actions">
     <button id="comment-popup-save">Save</button>
     <button id="comment-popup-cancel">Cancel</button>
@@ -499,7 +499,13 @@ h1.cover-title { font-size: clamp(2.5rem, 5.6vw, 4.6rem); line-height: 1.04; max
     document.getElementById('toc-btn').addEventListener('click', function () { tocOverlay.classList.toggle('visible'); });
     tocOverlay.addEventListener('click', function (e) { if (e.target === tocOverlay) tocOverlay.classList.remove('visible'); });
 
+    function isTypingInto(el) {
+      return el.isContentEditable || /^(TEXTAREA|INPUT|SELECT)$/.test(el.tagName);
+    }
+
     document.addEventListener('keydown', function (e) {
+      if (isTypingInto(e.target)) return;
+      if (document.getElementById('comment-popup').classList.contains('visible')) return;
       if (e.key === 'ArrowRight' || e.key === ' ' || e.key === 'PageDown') { e.preventDefault(); next(); }
       else if (e.key === 'ArrowLeft' || e.key === 'PageUp') { e.preventDefault(); prev(); }
       else if (e.key === 'Escape') { tocOverlay.classList.remove('visible'); }
@@ -669,6 +675,16 @@ h1.cover-title { font-size: clamp(2.5rem, 5.6vw, 4.6rem); line-height: 1.04; max
       activeRange = null;
     }
     popupCancel.addEventListener('click', closePopup);
+    popup.addEventListener('keydown', function (e) {
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        closePopup();
+      } else if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.target === popupInput) {
+        e.preventDefault();
+        e.stopPropagation();
+        popupSave.click();
+      }
+    });
 
     function insertMarker(range) {
       try {
@@ -731,6 +747,11 @@ h1.cover-title { font-size: clamp(2.5rem, 5.6vw, 4.6rem); line-height: 1.04; max
     function closePanelFn() { panel.classList.remove('visible'); }
     panelBtn.addEventListener('click', openPanel);
     panelClose.addEventListener('click', closePanelFn);
+    document.addEventListener('mousedown', function (e) {
+      if (!panel.classList.contains('visible')) return;
+      var inside = [panel, panelBtn, popup, selBtn].some(function (el) { return el.contains(e.target); });
+      if (!inside) closePanelFn();
+    });
 
     exportBtn.addEventListener('click', function () {
       var list = loadComments();
