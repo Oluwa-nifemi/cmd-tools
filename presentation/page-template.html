@@ -415,7 +415,7 @@ h2.section-head::before { content: counter(sec, decimal-leading-zero); font-fami
 <!-- ── Comment feature chrome (additive; see SKILL.md "Reviewer comments") ── -->
 <div id="comment-popup" class="comment-popup">
   <div class="comment-popup-quote" id="comment-popup-quote"></div>
-  <textarea id="comment-popup-input" placeholder="Your note on this…"></textarea>
+  <textarea id="comment-popup-input" placeholder="Your note on this… (Enter to save)"></textarea>
   <div class="comment-popup-actions">
     <button id="comment-popup-save">Save</button>
     <button id="comment-popup-cancel">Cancel</button>
@@ -566,6 +566,16 @@ h2.section-head::before { content: counter(sec, decimal-leading-zero); font-fami
       activeRange = null;
     }
     popupCancel.addEventListener('click', closePopup);
+    popup.addEventListener('keydown', function (e) {
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        closePopup();
+      } else if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.target === popupInput) {
+        e.preventDefault();
+        e.stopPropagation();
+        popupSave.click();
+      }
+    });
 
     function insertMarker(range) {
       try {
@@ -628,6 +638,11 @@ h2.section-head::before { content: counter(sec, decimal-leading-zero); font-fami
     function closePanelFn() { panel.classList.remove('visible'); }
     panelBtn.addEventListener('click', openPanel);
     panelClose.addEventListener('click', closePanelFn);
+    document.addEventListener('mousedown', function (e) {
+      if (!panel.classList.contains('visible')) return;
+      var inside = [panel, panelBtn, popup, selBtn].some(function (el) { return el.contains(e.target); });
+      if (!inside) closePanelFn();
+    });
 
     exportBtn.addEventListener('click', function () {
       var list = loadComments();
