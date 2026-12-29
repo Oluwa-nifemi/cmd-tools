@@ -2,6 +2,8 @@
 
 set -eu
 
+. "$SCRIPT_DIR/aot-cache.sh"
+
 REPL_CACHE_DIR="${HOME}/.cache/zed-clojure-repl"
 REPL_REGISTRY="${REPL_CACHE_DIR}/registry.json"
 REPL_LOCK_DIR="${REPL_CACHE_DIR}/locks"
@@ -601,6 +603,15 @@ start_repl() {
     prune_registry reserve "$root"
 
     set -- $(project_command "$root")
+    aot_jar=
+    if [ "$*" = "lein repl" ]; then
+        aot_jar="$(aot_jar_path "$root")"
+        if [ -f "$aot_jar" ]; then
+            touch "$aot_jar"
+            set -- lein update-in :resource-paths conj "\"$aot_jar\"" -- \
+                update-in :java-source-paths empty -- repl
+        fi
+    fi
     program="$1"
     shift
     log_path="$(log_path_for "$root")"
@@ -659,5 +670,9 @@ os.execvpe(
     fi
 
     register_repl "$root" "$pid" "$port" "$log_path" "$program" "$@"
+    if [ -n "$aot_jar" ] && [ ! -f "$aot_jar" ]; then
+        echo "precompiling libraries in the background; later starts will be faster" >&2
+        nohup nice "$SCRIPT_DIR/aot-cache.sh" build "$root" > "$REPL_CACHE_DIR/aot-build.log" 2>&1 < /dev/null &
+    fi
     printf '%s\n' "$port"
 }
