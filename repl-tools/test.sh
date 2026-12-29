@@ -53,6 +53,22 @@ import sys
 os.killpg(os.getpgid(int(sys.argv[1])), signal.SIGTERM)
 PY
 
+# An installed fastlein starts Leiningen projects instead of lein.
+fast_root="$TEST_DIR/fast-project"
+mkdir -p "$fast_root"
+touch "$fast_root/project.clj"
+cat > "$bin/fastlein" <<'EOF'
+#!/bin/sh
+printf '%s\n' "fastlein $*" "nREPL server started on port 52821 on host 127.0.0.1" >> "$ZED_NREPL_LOG"
+exec sleep 60
+EOF
+chmod +x "$bin/fastlein"
+REPL_FASTLEIN="$bin/fastlein"
+[ "$(start_repl "$fast_root")" = 52821 ]
+grep -qx 'fastlein repl :headless' "$(log_path_for "$fast_root")"
+stop_repl_process "$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["worktrees"][sys.argv[2]]["pid"])' "$REPL_REGISTRY" "$fast_root")"
+REPL_FASTLEIN=/nonexistent
+
 # Leiningen can leave its launcher waiting forever when the project JVM fails
 # before acknowledging startup. The wrapper must fail quickly and clean up the
 # whole process group instead of leaving an orphan for every retry.

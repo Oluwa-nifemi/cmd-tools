@@ -7,6 +7,9 @@ set -eu
 REPL_CACHE_DIR="${HOME}/.cache/zed-clojure-repl"
 REPL_REGISTRY="${REPL_CACHE_DIR}/registry.json"
 REPL_LOCK_DIR="${REPL_CACHE_DIR}/locks"
+# Starts Leiningen projects from a prebuilt image of the loaded code. Optional:
+# without it, startrepl uses lein.
+REPL_FASTLEIN="${REPL_FASTLEIN:-$HOME/.local/share/fastlein/fastlein}"
 REPL_START_TIMEOUT="${ZED_CLOJURE_REPL_START_SECONDS:-240}"
 REPL_EVAL_TIMEOUT=10
 # How long a caller waits on another process's startup lock before failing,
@@ -604,7 +607,9 @@ start_repl() {
 
     set -- $(project_command "$root")
     aot_jar=
-    if [ "$*" = "lein repl" ]; then
+    if [ "$*" = "lein repl" ] && [ -x "$REPL_FASTLEIN" ]; then
+        set -- "$REPL_FASTLEIN" repl :headless
+    elif [ "$*" = "lein repl" ]; then
         aot_jar="$(aot_jar_path "$root")"
         if [ -f "$aot_jar" ]; then
             touch "$aot_jar"
