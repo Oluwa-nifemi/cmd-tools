@@ -1,2 +1,5 @@
 # Private notes and large files. Listed here too, not only in the global gitignore, because this repo is public.
 /local/
+
+# Compiled by Python on each run
+__pycache__/
