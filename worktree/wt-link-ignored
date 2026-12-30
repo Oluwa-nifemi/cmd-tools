@@ -16,7 +16,7 @@
 
 set -uo pipefail
 
-: "${WT_LINK_IGNORED:=CLAUDE.md CLAUDE.local.md .claude .env* .zed AGENTS.md .agents local .codex/config.toml}"
+: "${WT_LINK_IGNORED:=CLAUDE.md CLAUDE.local.md .claude .env* .zed AGENTS.md .agents local .codex/config.toml .python-version}"
 : "${WT_LINK_IGNORED_RECURSIVE:=0}"
 
 warn() {
