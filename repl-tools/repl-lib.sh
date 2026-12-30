@@ -623,7 +623,7 @@ start_repl() {
     mkdir -p "$(dirname "$log_path")"
     : > "$log_path"
 
-    echo "starting REPL for $(basename "$root"), ~40s" >&2
+    echo "starting REPL for $(basename "$root"), 4-40s" >&2
     (
         cd "$root"
         exec env ZED_NREPL_LOG="$log_path" python3 -c '

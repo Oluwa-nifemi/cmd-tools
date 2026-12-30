@@ -30,3 +30,24 @@ out a runaway result, such as printing a huge collection. If the work is
 legitimate, change `-Xmx4g` to `-Xmx6g` in that file. Then run `killrepl` and
 `startrepl`, because a running REPL keeps its old limit. Tell the user you
 raised it.
+
+## Snapshot starts
+
+`startrepl` runs `~/.local/share/fastlein/fastlein` instead of `lein repl` when it
+is installed. If it is missing or fails, plain Leiningen is used.
+
+```sh
+F=~/.local/share/fastlein/fastlein
+$F :status      # on or off, snapshots, disk use, recent log
+$F :off         # plain Leiningen for every start, until $F :on
+```
+
+Use `:off` only when the snapshot is shown to be wrong, and tell the user, because
+it makes every start slow. Do not delete `~/.cache/fastlein` by hand: running REPLs
+use files in it.
+
+Snapshots are rebuilt in the background when files have been quiet for 60s and
+when a REPL stops. A build takes 1-2 minutes, so a Java process using CPU
+after an edit is normal. Do not kill it.
+
+Source, rebuild and undo steps: `~/Documents/work/clj-speed/README.md`.

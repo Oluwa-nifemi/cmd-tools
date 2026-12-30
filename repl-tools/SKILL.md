@@ -7,8 +7,9 @@ description: 'Evaluate Clojure code and run Clojure tests through a project-scop
 
 Run tools from the project directory. They resolve the REPL for that worktree
 and start one when needed. A first call on a cold project starts the REPL and
-then evaluates in the same call (about 40s), so do not retry or start a second
-one while it runs.
+then evaluates in the same call, so do not retry or start a second one while it
+runs. Expect about 4s, 15-20s soon after an edit, and up to 40s after a
+dependency change.
 
 Never run `lein repl` (it starts a JVM the registry, cap and cleanup cannot
 see). Never use `clj-nrepl-eval --discover-ports` (it can pick a REPL from
@@ -17,13 +18,47 @@ another worktree).
 ```sh
 runrepl '(+ 1 2)'
 runrepl --no-start '(+ 1 2)'
-runrepl --fresh '(+ 1 2)'      # kill REPL, start clean, evaluate (~40s, loses state)
+runrepl --fresh '(+ 1 2)'      # kill REPL, start clean, evaluate (4-40s, loses state)
 runrepl --port-owner 3000 '(user/stop)'   # target the worktree whose app holds port 3000
 runtests TEST_NS [SOURCE_NS...]           # reload sources + tests, run tests, one call
 startrepl
 killrepl [N]                   # current project, or REPL #N from `repls`
 repls                          # list live REPLs
 ```
+
+After editing a file, reload its namespace in the running REPL. A restart is
+slower and loses state. Restart only for a dependency change, a branch switch
+or a broken REPL.
+
+## Starts use a snapshot: when to doubt it
+
+`startrepl` loads the project from a snapshot of already compiled code
+(`fastlein`). It is meant to behave exactly like plain Leiningen. Changed files,
+and every file that loads after them, are loaded from source.
+
+Suspect the snapshot only if one of these happens in a freshly started REPL:
+
+- The code behaves like an older version of the file on disk.
+- `instance?`, a protocol call or a cast fails on a type that looks right, after
+  a `defrecord`, `deftype` or `defprotocol` was edited.
+- `ClassNotFoundException` for a class from a jar added to the running REPL.
+- The REPL does not start, but the source looks fine.
+
+Then compare with plain Leiningen, without asking the user to do it:
+
+```sh
+killrepl
+FASTLEIN_OFF=1 startrepl       # plain Leiningen for this start only (~40s)
+```
+
+- Same problem: the snapshot is not the cause. Debug the code. Run `killrepl`
+  before the next normal start.
+- Problem gone: keep working in this REPL and tell the user that the snapshot
+  gave a different result, with the file and the error. Read "Snapshot starts"
+  in [references/troubleshooting.md](references/troubleshooting.md).
+
+In a REPL that has been running for a while, stale state is far more likely. Reload
+the namespaces first.
 
 ## Do not run these bare (they hang agents)
 
