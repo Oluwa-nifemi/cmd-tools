@@ -5553,7 +5553,7 @@ index 56b13a39fd2b4d523b958823c2e50023ca67e849..062881c8ab06827c9d56e58718dababe
  (defn ^:private psh-cmd
    "Return the command vector that uses the PowerShell executable PSH to
 diff --git a/lib/src/clojure_lsp/config.clj b/lib/src/clojure_lsp/config.clj
-index 6e2b6aa7ec21e38efce381bb55b17b32b68d8804..4cc6723de8a1b09979095a1857146fd704228c3a 100644
+index 6e2b6aa7ec21e38efce381bb55b17b32b68d8804..8afa747fc421739efd96cdb38a91628a3a3338cf 100644
 --- a/lib/src/clojure_lsp/config.clj
 +++ b/lib/src/clojure_lsp/config.clj
 @@ -44,12 +44,22 @@
@@ -5580,6 +5580,15 @@ index 6e2b6aa7ec21e38efce381bb55b17b32b68d8804..4cc6723de8a1b09979095a1857146fd7
  (defn local-project-config-file ^File [project-root-uri]
    (let [project-root-path (io/file (shared/uri->filename project-root-uri))]
      (io/file project-root-path ".lsp" "config.edn")))
+@@ -61,7 +71,7 @@
+ (defn ^:private resolve-project-configs [project-root-uri ^java.io.File global-lsp-config-file]
+   (loop [dir (io/file (shared/uri->filename project-root-uri))
+          configs []]
+-    (let [file (local-project-config-file project-root-uri)
++    (let [file (io/file dir ".lsp" "config.edn")
+           parent (.getParentFile dir)]
+       (if parent
+         (recur parent (cond->> configs
 @@ -79,8 +89,21 @@
                       (resolve-global-config global-lsp-config-file))
                project-configs))))
@@ -10292,7 +10301,7 @@ index 2ce31966957fe993dd58cb73a0be2ea03e19840d..8b37e80460cdce630ac70b8ae81e0fe3
 -        raw (.digest algorithm bytes)]
 -    (format "%032x" (BigInteger. 1 raw))))
 diff --git a/lib/src/clojure_lsp/startup.clj b/lib/src/clojure_lsp/startup.clj
-index 417b7593efbc62e96ad697e40e0bf6794a6e5f50..1a4d793cdcf291539d5a47b17aa9169b25564398 100644
+index 417b7593efbc62e96ad697e40e0bf6794a6e5f50..4e8b7dfd792ce98dd66391c6e9d3bfca1f316019 100644
 --- a/lib/src/clojure_lsp/startup.clj
 +++ b/lib/src/clojure_lsp/startup.clj
 @@ -7,18 +7,23 @@
@@ -10710,21 +10719,25 @@ index 417b7593efbc62e96ad697e40e0bf6794a6e5f50..1a4d793cdcf291539d5a47b17aa9169b
  (defn ^:private copy-configs-from-classpath! [classpath settings db*]
    (when (and (get settings :copy-kondo-configs? true)
               (not (= :project-namespaces-only (:project-analysis-type @db*)))
-@@ -270,30 +565,53 @@
+@@ -269,33 +564,58 @@
+                (= :project-only (:project-analysis-type db))))
        (= :project-only (:project-analysis-type db))))
  
- (defn ^:private load-db-cache! [root-path db*]
+-(defn ^:private load-db-cache! [root-path db*]
 -  (let [db @db*]
 -    (when-let [db-cache (db/read-local-cache root-path db)]
-+  (let [db @db*
-+        lineage (when (:project-root-uri db)
-+                  (incremental-key db))
-+        local-cache (db/read-local-cache root-path db)]
-+    (when-let [db-cache (if (and local-cache (= lineage (:key (:incremental local-cache))))
-+                          local-cache
-+                          ;; the project files would all be analyzed again
-+                          (or (worktrees/restore! lineage db)
-+                              local-cache))]
++(defn ^:private load-db-cache!
++  ([root-path db*] (load-db-cache! root-path db* nil))
++  ([root-path db* hints]
++   (let [db @db*
++         lineage (when (:project-root-uri db)
++                   (incremental-key db))
++         local-cache (db/read-local-cache root-path db)]
++     (when-let [db-cache (if (and local-cache (= lineage (:key (:incremental local-cache))))
++                           local-cache
++                           ;; the project files would all be analyzed again
++                           (or (worktrees/restore! lineage db hints)
++                               local-cache))]
        (when (consider-local-db-cache? db db-cache)
 -        (let [analysis (lsp.kondo/canonicalize-java-analysis (:analysis db-cache))]
 +        (let [cached-dep-graph (:dep-graph db-cache)
@@ -10771,9 +10784,12 @@ index 417b7593efbc62e96ad697e40e0bf6794a6e5f50..1a4d793cdcf291539d5a47b17aa9169b
 +                               (cond-> (:built-in-linted db-cache)
 +                                 (assoc-in [:built-in-linted :analysis] analysis)))
                             (lsp.kondo/db-with-analysis state-db {:analysis analysis
-                                                                  :external? true}))))))))))
+-                                                                 :external? true}))))))))))
++                                                                 :external? true})))))))))))
  
-@@ -315,34 +633,113 @@
+ (defn ^:private cache-safe-value?
+   "Whether x contains only plain data that transit can serialize. clj-kondo
+@@ -315,34 +635,113 @@
                             (into {} (filter (comp cache-safe-value? val)) finding))
                           file-findings)))))
  
@@ -10895,7 +10911,7 @@ index 417b7593efbc62e96ad697e40e0bf6794a6e5f50..1a4d793cdcf291539d5a47b17aa9169b
  
  (defn ^:private project-paths-to-analyze [db]
    (concat
-@@ -351,6 +748,137 @@
+@@ -351,6 +750,137 @@
        (when (shared/file-exists? local-config)
          [(.getCanonicalPath local-config)]))))
  
@@ -11033,7 +11049,7 @@ index 417b7593efbc62e96ad697e40e0bf6794a6e5f50..1a4d793cdcf291539d5a47b17aa9169b
  (defn initialize-project
    [project-root-uri
     client-capabilities
-@@ -385,26 +913,63 @@
+@@ -385,26 +915,60 @@
      (publish-task-progress producer (:finding-kondo task-list) progress-token)
      (ensure-kondo-config-dir-exists! project-root-uri @db*)
      (publish-task-progress producer (:finding-cache task-list) progress-token)
@@ -11041,10 +11057,10 @@ index 417b7593efbc62e96ad697e40e0bf6794a6e5f50..1a4d793cdcf291539d5a47b17aa9169b
 -    (let [project-hash (classpath/project-specs->hash root-path settings)
 +    (let [;; answers wait for these, so do them while the cache is read
 +          project-hash* (future (classpath/project-specs->hash root-path settings))
-+          config-hash* (when (db/db-exists? @db*)
-+                         (let [config-dir (kondo-config-dir @db*)]
-+                           (future (:hash (incremental/config-state config-dir)))))
-+          _ (load-db-cache! root-path db*)
++          config-hash* (let [config-dir (kondo-config-dir @db*)]
++                         (future (:hash (incremental/config-state config-dir))))
++          _ (load-db-cache! root-path db* {:project-hash* project-hash*
++                                           :config-hash* config-hash*})
 +          project-hash @project-hash*
            settings-hash (config/settings-hash project-settings)
 -          kondo-config-hash (lsp.kondo/config-hash (str root-path))
@@ -11079,10 +11095,7 @@ index 417b7593efbc62e96ad697e40e0bf6794a6e5f50..1a4d793cdcf291539d5a47b17aa9169b
 +                              (or jars-changed?
 +                                  (not (:kondo-config @db*))
 +                                  (not= (:config-hash (:incremental @db*))
-+                                        (if (and config-hash* (not (:from-worktree? @db*)))
-+                                          @config-hash*
-+                                          ;; taking over the cache of a worktree can write configs
-+                                          (:hash (incremental/config-state (kondo-config-dir @db*)))))))]
++                                        @config-hash*)))]
        (if use-db-analysis?
 -        (let [classpath (:classpath @db*)]
 -          (logger/debug logger-tag (format "Using cached classpath %s" classpath))
@@ -11107,7 +11120,7 @@ index 417b7593efbc62e96ad697e40e0bf6794a6e5f50..1a4d793cdcf291539d5a47b17aa9169b
          (do
            (publish-task-progress producer (:discovering-classpath slow-tasks) progress-token)
            (when-let [classpath (classpath/scan-classpath! components)]
-@@ -413,19 +978,19 @@
+@@ -413,19 +977,19 @@
                             (-> db
                                 (assoc :project-hash project-hash
                                        :settings-hash settings-hash
@@ -11130,7 +11143,7 @@ index 417b7593efbc62e96ad697e40e0bf6794a6e5f50..1a4d793cdcf291539d5a47b17aa9169b
                (publish-task-progress producer (:analyzing-deps slow-tasks) progress-token)
                (analyze-external-classpath! root-path (project-paths-to-analyze @db*) classpath progress-token components)))))
        (publish-task-progress producer (:resolving-config task-list) progress-token)
-@@ -448,12 +1013,46 @@
+@@ -448,12 +1012,45 @@
                            (let [task (-> (:analyzing-project task-list)
                                           (partial-task files-done total-files))]
                              (publish-task-progress producer task progress-token)))
@@ -11143,8 +11156,7 @@ index 417b7593efbc62e96ad697e40e0bf6794a6e5f50..1a4d793cdcf291539d5a47b17aa9169b
 -          (upsert-db-cache! @db*)))
 +            ;; With a usable cache we answer right away and catch up with the
 +            ;; changes on disk in the background.
-+            background? (boolean (and use-db-analysis?
-+                                      (not jars-changed?)
++            background? (boolean (and (not namespaces-only?)
 +                                      (not (:api? @db*))
 +                                      (seq (:index (:incremental @db*)))
 +                                      (= (:key (:incremental @db*)) (incremental-key @db*))))
@@ -12309,10 +12321,10 @@ index 0000000000000000000000000000000000000000..ac88038d3be3838d8425d4cec651efa7
 +  (.delete (manifest-file dir)))
 diff --git a/lib/src/clojure_lsp/worktrees.clj b/lib/src/clojure_lsp/worktrees.clj
 new file mode 100644
-index 0000000000000000000000000000000000000000..b8f9f975479970418651a2a6a24d4d253139b340
+index 0000000000000000000000000000000000000000..531179598ca2666d81f1253c9ba1ce6edf8ba203
 --- /dev/null
 +++ b/lib/src/clojure_lsp/worktrees.clj
-@@ -0,0 +1,466 @@
+@@ -0,0 +1,482 @@
 +(ns clojure-lsp.worktrees
 +  "Machine wide snapshots of analyzed projects, for a new worktree of a project
 +  to start from the analysis of another one.
@@ -12627,7 +12639,13 @@ index 0000000000000000000000000000000000000000..b8f9f975479970418651a2a6a24d4d25
 +    (doseq [^File dir (.listFiles (snapshots-dir))
 +            :when (and (string/ends-with? (.getName dir) ".tmp")
 +                       (< (.lastModified dir) limit))]
-+      (delete-dir! dir))))
++      (delete-dir! dir))
++    (let [current (.getName (shared-dir))]
++      (doseq [^File dir (.listFiles (io/file (config/global-cache-dir) "worktrees"))
++              :when (and (.isDirectory dir)
++                         (not= current (.getName dir))
++                         (< (.lastModified dir) limit))]
++        (delete-dir! dir)))))
 +
 +(defn ^:private relative-hashes
 +  "The hash of each file of an incremental `index`, by path relative to root."
@@ -12673,6 +12691,8 @@ index 0000000000000000000000000000000000000000..b8f9f975479970418651a2a6a24d4d25
 +                   (save-kondo-files! (io/file tmp "kondo") (kondo-config-dir db) (kondo-dirs db) options)
 +                   (store/write-segment! (info-file tmp) nil
 +                                         {:lineage lineage
++                                          :project-hash (:project-hash cache)
++                                          :config-hash (:config-hash (:incremental cache))
 +                                          :files files
 +                                          :segments (into (segments (io/file tmp "project"))
 +                                                          (segments (io/file tmp "kondo")))})
@@ -12708,24 +12728,31 @@ index 0000000000000000000000000000000000000000..b8f9f975479970418651a2a6a24d4d25
 +(defn ^:private closest-snapshot
 +  "The usable snapshot of `lineage` which differs from the files under root the
 +  least, with its `:cache`."
-+  [lineage {:keys [path] :as root}]
++  [lineage {:keys [path] :as root} {:keys [project-hash* config-hash*]}]
 +  (let [hash-of (memoize (fn [file] (shared/file-hash (str path "/" file))))
 +        candidates (into []
 +                         (keep (fn [dir]
-+                                 (let [{:keys [files] :as info} (store/segment-extra (info-file dir))]
++                                 (let [{:keys [files project-hash config-hash] :as info} (store/segment-extra (info-file dir))]
 +                                   (when (= lineage (:lineage info))
-+                                     {:dir dir :files files}))))
++                                     {:dir dir
++                                      :files files
++                                      :project-hash project-hash
++                                      :config-hash config-hash}))))
 +                         (snapshots))
 +        distinguishing (distinguishing-files (map :files candidates))
 +        _ (in-batches hash-of distinguishing)
-+        differing (fn [{:keys [files]}]
-+                    (count (filter #(not= (get files %) (hash-of %)) distinguishing)))]
++        project-hash (when (> (count candidates) 1) (some-> project-hash* deref))
++        config-hash (when (> (count candidates) 1) (some-> config-hash* deref))
++        score (fn [{:keys [files] :as candidate}]
++                (+ (count (filter #(not= (get files %) (hash-of %)) distinguishing))
++                   (if (and project-hash (:project-hash candidate) (not= project-hash (:project-hash candidate))) 200 0)
++                   (if (and config-hash (:config-hash candidate) (not= config-hash (:config-hash candidate))) 2000 0)))]
 +    ;; the most recently used of equal ones
 +    (some (fn [{:keys [dir files] :as candidate}]
 +            (when (<= min-similarity (similarity files hash-of))
 +              (when-let [cache (store/load-store (io/file dir "project") root)]
 +                (assoc candidate :cache cache))))
-+          (sort-by differing candidates))))
++          (sort-by score candidates))))
 +
 +(defn ^:private with-current-stamps
 +  "The `ns-states` with the `stamps` of the cache files as restored here."
@@ -12756,29 +12783,30 @@ index 0000000000000000000000000000000000000000..b8f9f975479970418651a2a6a24d4d25
 +(defn restore!
 +  "The project cache for a worktree that has none of use, from the closest
 +  snapshot of `lineage`, or nil. Restores the clj-kondo cache too."
-+  [lineage db]
-+  (when-let [root (root db)]
-+    (let [config-dir (kondo-config-dir db)
-+          dirs (kondo-dirs db)]
-+      (try
-+        (shared/logging-task
-+          :worktrees/restore
-+          (when-let [{:keys [^File dir files cache]} (closest-snapshot lineage root)]
-+            (logger/info logger-tag (format "Starting from the analysis of another worktree, %s files, %s"
-+                                            (count files) (.getName dir)))
-+            (touch! dir)
-+            (let [{:keys [index ns-states]} (:incremental cache)
-+                  stamps (restore-kondo-files! (io/file dir "kondo") config-dir dirs root
-+                                               (set (keys ns-states))
-+                                               (inline-config-state-fn index))]
-+              (update (assoc cache :from-worktree? true)
-+                      :incremental assoc
-+                      ;; the files are other ones, have them read
-+                      :index (update-vals index #(dissoc % :stamp))
-+                      :ns-states (with-current-stamps ns-states stamps)))))
-+        (catch Throwable e
-+          (logger/error logger-tag "Could not use the analysis of another worktree" e)
-+          nil)))))
++  ([lineage db] (restore! lineage db nil))
++  ([lineage db hints]
++   (when-let [root (root db)]
++     (let [config-dir (kondo-config-dir db)
++           dirs (kondo-dirs db)]
++       (try
++         (shared/logging-task
++           :worktrees/restore
++           (when-let [{:keys [^File dir files cache]} (closest-snapshot lineage root hints)]
++             (logger/info logger-tag (format "Starting from the analysis of another worktree, %s files, %s"
++                                             (count files) (.getName dir)))
++             (touch! dir)
++             (let [{:keys [index ns-states]} (:incremental cache)
++                   stamps (restore-kondo-files! (io/file dir "kondo") config-dir dirs root
++                                                (set (keys ns-states))
++                                                (inline-config-state-fn index))]
++               (update (assoc cache :from-worktree? true)
++                       :incremental assoc
++                       ;; the files are other ones, have them read
++                       :index (update-vals index #(dissoc % :stamp))
++                       :ns-states (with-current-stamps ns-states stamps)))))
++         (catch Throwable e
++           (logger/error logger-tag "Could not use the analysis of another worktree" e)
++           nil))))))
 diff --git a/lib/test/clojure_lsp/all_libraries_test.clj b/lib/test/clojure_lsp/all_libraries_test.clj
 new file mode 100644
 index 0000000000000000000000000000000000000000..3a200d2e437b8dc71ea7d183c38c896243285b1c
