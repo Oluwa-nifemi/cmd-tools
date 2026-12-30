@@ -146,6 +146,9 @@ public final class Boot {
     RT.var("clojure.core", "load-data-readers").invoke();
   }
 
+  /** loads the units' __init classes: the application loader, for a delta image the overlay */
+  static ClassLoader unitLoader = Img.appLoader;
+
   static final class RunHook implements Img.Hook {
     final Checked c; volatile boolean boot = true, cut; int fromImage, fromSource; Map<String, String> counters;
     RunHook(Checked c) { this.c = c; }
@@ -156,14 +159,14 @@ public final class Boot {
         if (!boot) forceFor(base, first);
         return false;
       }
-      if (boot && first && !cut && !c.ix.stale[u]) { fromImage++; Img.init(base, Img.appLoader);
+      if (boot && first && !cut && !c.ix.stale[u]) { fromImage++; Img.init(base, unitLoader);
         if (counters != null) { String n = counters.get(base); if (n != null) Counters.atLeast(n); }
         if (base.equals("clj_reload/parse")) CljReload.install(new File(System.getProperty("img.idx").replace(".idx", ".par")), c.ix, dirs());
         return true; }
       // A library file that this process has not loaded yet: same bytes as the jar, which cannot have been edited.
       // Everything it was compiled against is library code too. A second load (:reload) reads the source. Only while nothing
       // is different from what the build saw: the build loaded all other units before it.
-      if (!boot && first && c.ix.exact && !cut && c.ix.jarOnly[u] && LIBS_LATER) { log("image " + base); Img.init(base, Img.appLoader); return true; }
+      if (!boot && first && c.ix.exact && !cut && c.ix.jarOnly[u] && LIBS_LATER) { log("image " + base); Img.init(base, unitLoader); return true; }
       if (boot) {
         fromSource++;
         // Loaded again, or loaded from source only for what its macros do: later units of the image are linked to the types that
@@ -202,7 +205,6 @@ public final class Boot {
       // before Var is initialised: without it reads of defs are not recorded, and Soft would trust edits it must not
       System.setProperty("img.build", "true");
       RT.init();
-      Ids.reserve(new File(rest[0]), new File(rest[1]));
       prepend(dirs());
       Thread.currentThread().setContextClassLoader(new Overlay(Boot.class.getClassLoader()));
       projectDataReaders();
@@ -217,7 +219,6 @@ public final class Boot {
     Checked[] box = new Checked[1];
     Thread ck = new Thread(() -> box[0] = none ? nothing() : check(idx), "img-check0"); ck.start();
     RT.init();
-    Ids.advance(new File(idx.getPath().replace(".idx", ".ids")));
     log("clojure");
     ck.join();
     Checked c = box[0];
@@ -236,12 +237,18 @@ public final class Boot {
     }
     prepend(dirs());
     System.setProperty("java.class.path", String.join(SEP, dirs()) + SEP + String.join(SEP, jars()));
-    if (c.ix.nstale > 0) {
+    String delta = System.getProperty("img.delta");       // the delta image's directory
+    if (c.ix.nstale > 0 || delta != null) {
       Overlay o = new Overlay(Boot.class.getClassLoader());
+      if (delta != null) {
+        o.delta(new File(delta));
+        unitLoader = o;
+        Img.deltaLoader = o;
+      }
       File cls = new File(idx.getPath().replace(".idx", ".cls"));
       if (cls.exists() && c.ix.units != null) { Set<String> keep = new HashSet<>(); o.stale = Index.staleClasses(cls, c.ix.stale, c.ix.soft, keep); if (!keep.isEmpty()) Img.keep = keep; }
       Thread.currentThread().setContextClassLoader(o); Img.hiding = o;
-      if (!none && (PREDICT || !c.ix.exact)) System.err.println("clj-image: " + c.ix.changedFiles + " changed file(s)" + (PREDICT || c.ix.exact ? "" : ", from " + c.ix.cause + " on in load order") + "; " + (c.ix.jarNote == null ? "" : c.ix.jarNote + "; ") + c.ix.nstale + " of " + c.ix.stale.length + " load units from source" + (!PREDICT || c.ix.cause == null ? "" : " (" + c.ix.cause + ")"));
+      if (!none && c.ix.nstale > 0 && (PREDICT || !c.ix.exact)) System.err.println("clj-image: " + c.ix.changedFiles + " changed file(s)" + (PREDICT || c.ix.exact ? "" : c.ix.depGraph ? " (dep graph)" : ", from " + c.ix.cause + " on in load order") + "; " + (c.ix.jarNote == null ? "" : c.ix.jarNote + "; ") + c.ix.nstale + " of " + c.ix.stale.length + " load units from source" + (!PREDICT || c.ix.cause == null ? "" : " (" + c.ix.cause + ")"));
     }
     projectDataReaders();
     RunHook h = new RunHook(c);

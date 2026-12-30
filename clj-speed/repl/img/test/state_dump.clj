@@ -3,7 +3,8 @@
 (ns img.state-dump
   (:require [clojure.string :as str]))
 
-(run! require '[nrepl.server cider.nrepl])
+(doseq [n (str/split (System/getProperty "img.dump-require" "nrepl.server,cider.nrepl") #",") :when (seq n)]
+  (require (symbol n)))
 
 (defn- norm
   "class names without generated numbers"
@@ -69,7 +70,7 @@
               (catch Throwable t (str "threw " (.getName (class t)) " " (ex-message t))))))
 
 (defn- probe [^java.io.PrintWriter out]
-  (let [nses (sort-by (comp str ns-name) (filter #(str/starts-with? (str (ns-name %)) "acme.") (all-ns)))
+  (let [nses (sort-by (comp str ns-name) (filter #(str/starts-with? (str (ns-name %)) (System/getProperty "img.dump-prefix" "acme.")) (all-ns)))
         vars (for [n nses, [_ v] (sort-by key (ns-interns n))] v)
         protocols (filter #(let [r (and (.hasRoot ^clojure.lang.Var %) @%)] (and (map? r) (:on-interface r))) vars)
         args [[1] [{:id 1 :kind :a :amount 2 :x 3}] [[{:kind :a} {:kind :b :amount 1} {:kind :a :amount 4}]] [:a] [{:mode :slow} {:x 1}]]]

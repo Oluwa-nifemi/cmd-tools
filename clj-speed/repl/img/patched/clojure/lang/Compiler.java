@@ -6623,6 +6623,9 @@ public static class LocalBinding{
 	public boolean recurMistmatch = false;
     public boolean used = false;
 
+    // closed-overs are kept in hash maps: with the identity hash their order, and the class bytes, differ from run to run
+    public int hashCode(){ return idx * 31 + name.hashCode(); }
+
     public LocalBinding(int num, Symbol sym, Symbol tag, Expr init, boolean isArg,PathNode clearPathRoot)
                 {
 		if(maybePrimitiveType(init) != null && tag != null)

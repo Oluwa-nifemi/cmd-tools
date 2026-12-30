@@ -200,17 +200,32 @@ public final class Index {
       if (cause == null || t[f] < limit) { limit = t[f]; cause = Reads.describe(files[f]); }
     }
     exact = limit == NEVER;
-    for (int u = 0; u < n; u++) own[u] = (flags[u] & SOURCE) != 0 || end[u] > limit;
-    // A unit that was complete before that, but is linked to a type of one that has to be read from source (one that cannot
-    // be compiled, or one that loaded it half way): there the type is made again.
     boolean[] alone = new boolean[n];
     for (int u = 0; u < n; u++) alone[u] = (flags[u] & ALONE) != 0;
+    boolean safeDepGraph = !exact && !Boolean.getBoolean("img.strict-prefix");
+    if (safeDepGraph) {
+      for (int f = 0; f < files.length; f++) if (bad[f] && t[f] != NEVER) {
+        int u = unitOf[f];
+        if (fdir[f] < 0 || nowDir[f] < 0 || cls(f) || fsize[f] == DIR || u < 0
+            || first[f] != NEVER || (flags[u] & (SOURCE | ALONE)) != 0 || parent[u] >= 0 || units[u].equals("user")) {
+          safeDepGraph = false;
+          break;
+        }
+      }
+    }
+    depGraph = safeDepGraph;
+    if (depGraph) {
+      for (int u = 0; u < n; u++) own[u] = (flags[u] & SOURCE) != 0 || (src[u] >= 0 && bad[src[u]]);
+    } else {
+      for (int u = 0; u < n; u++) own[u] = (flags[u] & SOURCE) != 0 || end[u] > limit;
+    }
     propagate(own.clone(), alone);
   }
   private boolean cls(int f) { return fdir[f] != INPUT && files[f].endsWith(".class"); }
   private static final String[] EXTS = {".clj", ".cljc", "__init.class"};
   /** Units whose load was complete at this time are valid. */ public int limit = NEVER;
   /** Nothing that the image was built from is different. */ public boolean exact;
+  /** Used dependency-graph invalidation instead of the linear load-order cutoff. */ public boolean depGraph;
 
   /** units with a changed input of their own */ public boolean[] own;
   /** units that are outdated but whose dependents are not */ public boolean[] soft;

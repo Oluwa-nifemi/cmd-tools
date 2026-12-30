@@ -294,7 +294,16 @@ private static final class DefaultComparator implements Comparator, Serializable
     }
 }
 
-static AtomicInteger id = new AtomicInteger(1);
+// see img.Ids: a build gives each unit its own range, everything else counts above all of them
+static AtomicInteger id = new AtomicInteger(img.Ids.RUNTIME);
+private static volatile int idLimit = Integer.MAX_VALUE;
+public static int idLimit(){ return idLimit; }
+/** sets the next id and the end of its range; returns the former two */
+public static long ids(int next, int limit){
+	long former = (long) id.getAndSet(next) << 32 | (idLimit & 0xffffffffL);
+	idLimit = limit;
+	return former;
+}
 
 static public URL toUrl(String url) throws MalformedURLException {
     try {
@@ -527,7 +536,8 @@ private synchronized static void doInit() {
 }
 
 static public int nextID(){
-	return id.getAndIncrement();
+	int i = id.getAndIncrement();
+	return i < idLimit ? i : img.Ids.overflow(i);
 }
 
 // Load a library in the System ClassLoader instead of Clojure's own.

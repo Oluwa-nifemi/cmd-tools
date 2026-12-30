@@ -10,6 +10,18 @@ import java.util.concurrent.ConcurrentHashMap;
 public class Overlay extends DynamicClassLoader {
   public final ConcurrentHashMap<String, byte[]> pending = new ConcurrentHashMap<>();
   public Set<String> stale = Collections.emptySet();
+  /** Delta image: classes that replace or add to those of the whole image on the class path, and names of its classes
+   *  that no longer exist. */
+  private java.util.zip.ZipFile delta;
+  private String deltaUrl;
+  private Set<String> removed = Collections.emptySet();
+  void delta(java.io.File gen) throws java.io.IOException {
+    java.io.File bin = new java.io.File(gen, "delta.bin");
+    delta = new java.util.zip.ZipFile(bin);
+    deltaUrl = "jar:" + bin.toURI() + "!/";
+    removed = new HashSet<>(java.nio.file.Files.readAllLines(new java.io.File(gen, "delta.rm").toPath()));
+  }
+  boolean fromDelta(String name) { return delta != null && delta.getEntry(name.replace('.', '/') + ".class") != null; }
   private final ConcurrentHashMap<String, Class<?>> defined = new ConcurrentHashMap<>();
 
   public Overlay(ClassLoader parent) { super(parent); }
@@ -19,7 +31,15 @@ public class Overlay extends DynamicClassLoader {
     if (c != null) return c;
     byte[] b = pending.remove(name);
     if (b != null) { c = defineClass(name, b, null); defined.put(name, c); return c; }
-    if (stale.contains(name)) {
+    if (delta != null && !stale.contains(name)) {
+      java.util.zip.ZipEntry e = delta.getEntry(name.replace('.', '/') + ".class");
+      if (e != null) {
+        try (java.io.InputStream in = delta.getInputStream(e)) { b = in.readAllBytes(); }
+        catch (java.io.IOException x) { throw new ClassNotFoundException(name, x); }
+        c = defineClass(name, b, 0, b.length); defined.put(name, c); return c;
+      }
+    }
+    if (stale.contains(name) || removed.contains(name)) {
       // a class file in a project directory is what a source load finds; define it here, the parent would give the image's copy
       java.io.File disk = onDisk(name);
       if (disk != null) try { byte[] d = java.nio.file.Files.readAllBytes(disk.toPath()); c = defineClass(name, d, null); defined.put(name, c); return c; }
@@ -43,6 +63,13 @@ public class Overlay extends DynamicClassLoader {
 
   @Override public URL getResource(String name) {
     Img.Rec r = Img.rec; if (r != null) r.resource(name);
+    if (delta != null && name.endsWith(".class")) {
+      if (removed.contains(name.substring(0, name.length() - 6).replace('/', '.'))) return null;
+      URL u = super.getResource(name);
+      if (u == null && delta.getEntry(name) != null)
+        try { return java.net.URI.create(deltaUrl + name.replace("$", "%24")).toURL(); } catch (Exception e) { }
+      return u;
+    }
     return super.getResource(name);
   }
   @Override public Enumeration<URL> getResources(String name) throws java.io.IOException {

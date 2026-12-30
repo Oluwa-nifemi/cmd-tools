@@ -109,7 +109,7 @@ public final class JarDelta {
     for (String s : utf) if (s != null && s.length() > 2 && (s.charAt(0) == '(' || s.charAt(0) == 'L' && s.endsWith(";") || s.charAt(0) == '[')) desc(s, out);
   }
   private static void desc(String s, Set<String> out) {
-    for (int i = 0; (i = s.indexOf('L', i)) >= 0; ) { int e = s.indexOf(';', i); if (e < 0) return; out.add(s.substring(i + 1, e)); i = e; }
+    for (int i = 0; (i = s.indexOf('L', i)) >= 0; ) { int e = s.indexOf(';', i); if (e < 0) return; String t = s.substring(i + 1, e); if (!t.isEmpty() && t.indexOf('\u0001') < 0 && t.indexOf(' ') < 0) out.add(t); i = e; }
   }
   private static final Map<String, Set<String>> MEMO = new HashMap<>();
   /** packages of the class and of everything it inherits from */

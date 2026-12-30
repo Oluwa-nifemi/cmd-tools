@@ -8,11 +8,9 @@ import java.util.*;
 public final class Lz {
   static final int PRIVATE = 1, DYNAMIC = 2, MACRO = 4, FN = 8, CONST = 16, CLASSES = 32;
 
-  /** The next RT.nextID is at least n (see img.Ids). */
   public static Object rawRoot(Var v) { return v.root; }
   public static boolean isLazy(Object r) { return r instanceof LazyRoot || r instanceof Var.Unbound; }
   public static Class<?> inMemory(String name) { return DynamicClassLoader.findInMemoryClass(name); }
-  public static void atLeastID(int n) { RT.id.updateAndGet(x -> Math.max(x, n)); }
 
   // ---- encoding (compiler) ----
   static void putInt(StringBuilder b, int x) {

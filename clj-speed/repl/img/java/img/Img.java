@@ -15,6 +15,9 @@ public final class Img {
   /** loader that defines the image classes (the application loader) */
   public static ClassLoader appLoader = Img.class.getClassLoader();
 
+  /** start of a delta image: the loader that defines the delta's classes; else null */
+  public static ClassLoader deltaLoader;
+
   /** build: *compile-path* values whose classes are kept here (by class name) instead of being written one file each */
   public static final Map<String, Map<String, byte[]>> sinks = new java.util.concurrent.ConcurrentHashMap<>();
 
@@ -103,7 +106,9 @@ public final class Img {
   private static void made(Class<?> c) throws ClassNotFoundException {
     java.security.ProtectionDomain p = c.getProtectionDomain(); java.security.CodeSource s = p == null ? null : p.getCodeSource();
     String name = c.getName(); int dot = name.lastIndexOf('.');
-    if (s != null && s.getLocation() != null && s.getLocation().getPath().endsWith("/image.jar") && dot > 0 && !LOADED.contains(name.substring(0, dot).replace('.', '/')))
+    boolean image = s != null && s.getLocation() != null && s.getLocation().getPath().endsWith("/image.jar")
+        || deltaLoader != null && c.getClassLoader() == deltaLoader && ((Overlay) deltaLoader).fromDelta(name);
+    if (image && dot > 0 && !LOADED.contains(name.substring(0, dot).replace('.', '/')))
       throw new ClassNotFoundException(name);
   }
   /** The loader to ask in place of l: the one of the image also finds classes that an edit has outdated, and never those that were made

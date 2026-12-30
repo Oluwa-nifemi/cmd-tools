@@ -38,14 +38,15 @@ public DynamicClassLoader(){
 }
 
 public DynamicClassLoader(ClassLoader parent){
-	super(EMPTY_URLS,parent);
+	// (.getClassLoader of a class of the image)
+	super(EMPTY_URLS, img.Img.visible(parent));
 }
 
 public Class defineClass(String name, byte[] bytes, Object srcForm){
 	java.util.Set<String> keep = img.Img.keep;
 	if(keep != null && keep.contains(name))
 		// an edited file whose type definitions are unchanged: its compiled dependents link to the class in the image
-		try { return Class.forName(name, false, img.Img.appLoader); } catch(ClassNotFoundException e) { }
+		try { return Class.forName(name, false, img.Img.deltaLoader != null ? img.Img.deltaLoader : img.Img.appLoader); } catch(ClassNotFoundException e) { }
 	img.Img.defined(name);
 	Util.clearCache(rq, classCache);
 	if(!resolvedLinkedTypes)

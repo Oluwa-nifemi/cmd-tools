@@ -17,7 +17,7 @@ import java.util.function.BiConsumer;
  *  into later code from there. */
 public final class Reads {
   static final char MARK = '\u0001';
-  public static boolean isInput(String name) { return !name.isEmpty() && name.charAt(0) == MARK; }
+  public static boolean isInput(String name) { return !name.isEmpty() && name.charAt(0) == MARK && name.indexOf('\t') > 1; }
   public static boolean isTaint(String name) { return name.startsWith("\u0001taint\t"); }
   public static boolean isTime(String name) { return name.equals("\u0001taint\ttime"); }
 
@@ -26,7 +26,7 @@ public final class Reads {
   private static final Set<String> VOLATILE_ENV = Set.of("PWD", "OLDPWD", "SHLVL", "_", "TERM_SESSION_ID", "WINDOWID", "COLUMNS", "LINES",
       "ITERM_SESSION_ID", "TERM", "TERM_PROGRAM", "TERM_PROGRAM_VERSION", "COLORTERM", "SSH_AUTH_SOCK", "SECURITYSESSIONID", "TMUX", "TMUX_PANE",
       "STARSHIP_SESSION_KEY", "XPC_FLAGS", "XPC_SERVICE_NAME", "__CFBundleIdentifier", "INSIDE_EMACS",
-      "CLJ_IMAGE_CACHE", "CLJ_IMAGE_ENV_IGNORE", "CLJ_IMAGE_PREDICT", "JDK_JAVA_OPTIONS", "JAVA_TOOL_OPTIONS", "JAVA_MAIN_CLASS", "CLJ_IMAGE_KEEP", "CLJ_IMAGE_JOBS", "CLJ_IMAGE_JVM_OPTS", "LEINLAUNCH_EXEC", "LEINLAUNCH_CACHE");
+      "CLJ_IMAGE_CACHE", "CLJ_IMAGE_ENV_IGNORE", "CLJ_IMAGE_PREDICT", "CLJ_IMAGE_DELTA", "CLJ_IMAGE_DELTA_MAX", "CLJ_IMAGE_STRICT_PREFIX", "JDK_JAVA_OPTIONS", "JAVA_TOOL_OPTIONS", "JAVA_MAIN_CLASS", "CLJ_IMAGE_KEEP", "CLJ_IMAGE_JOBS", "CLJ_IMAGE_JVM_OPTS", "LEINLAUNCH_EXEC", "LEINLAUNCH_CACHE");
 
   private static String local(String v) { return v == null ? "absent" : "=" + v.replace(ROOT, "@P"); }
   private static boolean passing(String prop) {       // differs between the build JVM and a started one by itself

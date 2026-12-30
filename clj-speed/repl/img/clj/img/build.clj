@@ -5,8 +5,8 @@
            (java.net URL) (java.security MessageDigest)
            (java.nio.file Files CopyOption StandardCopyOption)
            (java.nio.file.attribute FileAttribute)
-           (java.util.zip ZipEntry ZipOutputStream CRC32)
-           (img Counters Reads JarDelta CljReload Soft Trace Img Img$Hook Img$Rec Index Boot Overlay)
+           (java.util.zip ZipEntry ZipFile ZipOutputStream CRC32)
+           (img Ids Counters Reads JarDelta CljReload Soft Trace Img Img$Hook Img$Rec Index Boot Overlay)
            (clojure.lang Compiler Var RT)))
 (set! *warn-on-reflection* true)
 
@@ -244,7 +244,8 @@
         k (@base path)
         [_ ns-n ns-len] (head src)
         cached (and k (not bare) (not again) (.exists (unit-record k))
-                    (.containsKey (read-classes (entry-dir k)) (str (munge-path path) "__init")))]
+                    (.containsKey (read-classes (entry-dir k)) (str (munge-path path) "__init"))
+                    (Ids/free (:slots (read-edn (unit-record k)))))]
     (println (if cached "cached " "compile") path) (flush)
     (begin! path)
     (binding [*stack* (conj *stack* path)
@@ -252,7 +253,8 @@
                       :items (atom []) :kids (atom 0) :form (atom 0) :taint (atom []) :ns-n ns-n :file (str path (re-find #"\.cljc?$" (.getPath u)))
                       :todo (atom (if cached (:items (read-edn (unit-record k))) []))}]
       (current-unit *unit* (if cached
-        (do (doseq [[cn b] (read-classes (entry-dir k))]
+        (do (Ids/claim (:slots (read-edn (unit-record k))))
+            (doseq [[cn b] (read-classes (entry-dir k))]
               (.put (.pending ^Overlay (loader)) cn (Trace/forBuild cn b)))
             (let [[_ ran] (tracing (trace? u) (Img/init path (loader)))
                   r (read-edn (unit-record k))]
@@ -262,6 +264,7 @@
               (finish path (assoc r :key k :url (str u) :ran (if predict? (into (set (:ran r)) ran) (:ran r)) :src src :ns-len ns-len))
               (end! path)))
         (let [ran (atom nil)
+              slots (atom nil)
               count0 (Counters/now)
               tmp (.toFile (Files/createTempDirectory (.toPath (File. (str @store "/tmp"))) "u" (make-array FileAttribute 0)))
               ;; what the compiler writes under tmp goes here
@@ -271,10 +274,12 @@
             (binding [*compile-files* true *compile-path* (.getPath tmp) *ns* *ns* *unchecked-math* *unchecked-math*
                       *warn-on-reflection* *warn-on-reflection*]
               (reset! ran (second (tracing (trace? u)
-                                             (try (compile-or-load path u src)
+                                             (let [outer (Ids/enter path)]
+                                               (try (compile-or-load path u src)
                    ;; thrown after the last form was evaluated, so the unit is loaded; at run time it needs its source
                    (catch IndexOutOfBoundsException e
-                     (if (re-find #"too large" (str (.getMessage e))) (do (println "too large for a class file:" path) (swap! source-only conj path)) (throw e))))))))
+                     (if (re-find #"too large" (str (.getMessage e))) (do (println "too large for a class file:" path) (swap! source-only conj path)) (throw e)))
+                   (finally (reset! slots (vec (Ids/leave outer))))))))))
             ;; class files that a library wrote itself, not through the compiler
             (doseq [[cn _ ^File f] (class-files tmp)]
               (.putIfAbsent mem cn (Files/readAllBytes (.toPath f)))
@@ -318,7 +323,7 @@
                       (when-let [k0 (@base-keys path)]
                         (when (not= (type-names (keys (read-classes (entry-dir k0)))) (type-names (keys mem))) (cut! path))))]
               ;; what this very compilation depended on travels with the classes; the shared record only helps to find the key
-              (write-edn (File. tmp "unit.edn") {:deps deps :parts parts :res res :ran @ran :enum enum :pk pk :items @(:items *unit*) :kids @(:kids *unit*) :count cnt})
+              (write-edn (File. tmp "unit.edn") {:deps deps :parts parts :res res :ran @ran :enum enum :pk pk :slots @slots :items @(:items *unit*) :kids @(:kids *unit*) :count cnt})
               (write-classes tmp mem)
               (Files/move (.toPath tmp) (.toPath d) (into-array CopyOption [StandardCopyOption/ATOMIC_MOVE]))
               (finish path {:key k :deps deps :parts parts :res res :url (str u) :ran @ran :enum enum :pk pk :src src :ns-len ns-len :count cnt})
@@ -454,7 +459,7 @@
   "Returns [risky stateful]: the second are those, as ns/name, whose expansion changes state (not merely defines)."
   (let [nses (set nses)
         of (fn [prefix] (keep (fn [^String s] (when (.startsWith s prefix) (subs s 1))) ran))
-        project? (fn [^String q] (contains? nses (subs q 0 (.indexOf q "/"))))
+        project? (fn [^String q] (let [i (.indexOf q "/")] (and (pos? i) (contains? nses (subs q 0 i)))))
         nm (fn [^String q] (subs q (inc (.indexOf q "/"))))
         expanded (set (of "!"))
         macros (for [n nses :let [ns (find-ns (symbol n))] :when ns, [s v] (ns-interns ns) :when (:macro (meta v))] (str n "/" s))
@@ -468,6 +473,59 @@
         risky (filter #(risky (nm %)) (distinct (concat (filter project? (of "*")) (filter project? (of "&")) macros)))]
     (println "macros that make an edited body outdate dependents:" (count risky) (vec (take 20 (sort risky))))
     [(sort risky) (sort stateful)]))
+
+(defn put-entry [^ZipOutputStream z ^String rel ^bytes b]
+  (let [crc (CRC32.)]
+    (.update crc b)
+    (.putNextEntry z (doto (ZipEntry. rel) (.setTime 315619200000) (.setSize (alength b)) (.setCrc (.getValue crc))))
+    (.write z b 0 (alength b))))
+(defn write-jar [^String file entries]
+  (with-open [z (ZipOutputStream. (BufferedOutputStream. (FileOutputStream. file) 1048576))]
+    (.setMethod z ZipOutputStream/STORED)
+    (doseq [[rel b] entries] (put-entry z rel b))))
+
+(defn delta-or-image
+  "entries: [rel bytes] of every class of the new image, in load order. With a whole image to build on (img.delta-base), writes
+   delta.bin (classes that are new or differ from its, and every class that mentions one of them or a removed one, since the
+   application loader would link it to the old one) and delta.rm (its classes that are gone); if that is more than
+   img.delta-max percent of the classes, or without such an image, writes a whole image.jar."
+  [^String out entries]
+  (if-let [dir (System/getProperty "img.delta-base")]
+    (with-open [z (ZipFile. (str dir "/image.jar"))]
+      (let [t0 (System/nanoTime)
+            internal (fn [^String rel] (subs rel 0 (- (count rel) 6)))
+            names (java.util.HashSet. ^java.util.Collection (mapv (comp internal first) entries))
+            removed (vec (for [^ZipEntry e (enumeration-seq (.entries z))
+                               :let [n (internal (.getName e))] :when (not (.contains names n))] n))
+            differs (fn [[^String rel ^bytes b]]
+                      (let [e (.getEntry z rel) crc (CRC32.)]
+                        (.update crc b)
+                        (not (and e (= (.getSize e) (alength b)) (= (.getCrc e) (.getValue crc))))))
+            changed (java.util.HashSet. ^java.util.Collection (mapv (comp internal first) (filter differs entries)))
+            hot (java.util.HashSet. changed)
+            _ (.addAll hot ^java.util.Collection removed)
+            users (java.util.HashMap.)
+            _ (when (seq hot)
+                (doseq [[rel b] entries]
+                  (let [s (java.util.HashSet.) n (internal rel)]
+                    (JarDelta/mentioned b s)
+                    (doseq [m s :when (.contains names m)]
+                      (.add ^java.util.ArrayList (.computeIfAbsent users m (reify java.util.function.Function (apply [_ _] (java.util.ArrayList.)))) n))
+                    (doseq [m s :when (.contains hot m)] (.add changed n)))))
+            _ (loop [todo (vec changed)]
+                (when-let [n (peek todo)]
+                  (recur (into (pop todo) (filter #(.add changed %) (.get users n))))))
+            part (filterv #(.contains changed (internal (first %))) entries)
+            total (count entries)
+            max-percent (Double/parseDouble (System/getProperty "img.delta-max" "15"))
+            big (> (* 100.0 (count part)) (* max-percent total))]
+        (println "clj-image: delta:" (count part) "of" total "classes," (count removed) "removed,"
+                 (quot (- (System/nanoTime) t0) 1000000) "ms to find them" (if big "- too large, writing a whole image" ""))
+        (if big
+          (write-jar (str out "/image.jar") entries)
+          (do (write-jar (str out "/delta.bin") part)
+              (spit (str out "/delta.rm") (apply str (for [^String n removed] (str (.replace n \/ \.) "\n"))))))))
+    (write-jar (str out "/image.jar") entries)))
 
 (defn write-image [^String out]
   (let [paths (vec @order)
@@ -499,16 +557,13 @@
         ix (Index.)
         jars (vec (Boot/jars))
         classes (object-array (count paths))]
-    (with-open [z (ZipOutputStream. (BufferedOutputStream. (FileOutputStream. (str out "/image.jar")) 1048576))]
-      (.setMethod z ZipOutputStream/STORED)
+    (let [entries (java.util.ArrayList.)]
       (doseq [path paths :let [{:keys [key stock part]} (@recorded path)]]
         (let [cs (when-not (or stock part) (read-classes (entry-dir key)))]
           (aset classes (idx path) (into-array String (keys cs)))
-          (doseq [[cn ^bytes b] cs :let [rel (class-rel cn)] :when (.add seen rel)]
-            (let [crc (CRC32.)]
-              (.update crc b)
-              (.putNextEntry z (doto (ZipEntry. ^String rel) (.setTime 315619200000) (.setSize (alength b)) (.setCrc (.getValue crc))))
-              (.write z b 0 (alength b)))))))
+          (doseq [[cn b] cs :let [rel (class-rel cn)] :when (.add seen rel)]
+            (.add entries [rel b]))))
+      (delta-or-image out entries))
     (let [us (map @recorded paths)]
       (set! (.deps ix) (into-array (map (fn [m] (int-array (keep idx (:deps m)))) us)))
       (set! (.fdeps ix) (into-array (map (fn [p m] (int-array (distinct (concat [(file-id (str p ".clj")) (file-id (str p ".cljc"))]

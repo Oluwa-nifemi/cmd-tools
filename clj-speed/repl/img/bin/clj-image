@@ -54,6 +54,12 @@ in_use() {          # $1 = generation; forgets dead users
   local u used=1
   if [ -f "$1/builder" ]; then { read -r u < "$1/builder"; } 2>/dev/null; kill -0 "$u" 2>/dev/null && return 0
   elif [ ! -f "$1/meta" ] && young "$1"; then return 0; fi      # made by a build that has not written its name yet
+  local b n=${1##*/}
+  for u in "${1%/*}"/gen-*/base; do      # the base of a delta image
+    [ -f "$u" ] || continue
+    { read -r b < "$u"; } 2>/dev/null
+    [ "$b" != "${n%.dead}" ] || return 0
+  done
   for u in "$1"/users/*; do
     [ -e "$u" ] || continue
     if kill -0 "${u##*/}" 2>/dev/null; then used=0; else rm -f "$u"; fi
@@ -67,7 +73,7 @@ drop() {            # rename first, so that no start can choose it while it is r
 }
 
 tool_sum() { cat "$TOOL"/java/img/*.java "$TOOL"/java/probe/img/probe/*.java "$TOOL"/java/clojure/lang/*.java "$TOOL"/patched/clojure/lang/*.java "$TOOL"/clj/img/*.clj "$TOOL"/build.sh | cksum; }
-LAYOUT=7      # of an image folder; part of the key
+LAYOUT=8      # of an image folder; part of the key
 # Removes images that this version cannot use, whatever the project, and compiled classes of this tool that no image refers to.
 clean_others() {      # $1 = cache
   local k g s t sum refs; sum=$(tool_sum) || return 0
@@ -339,7 +345,8 @@ put_init() {
   local i=0
   while [ $i -lt ${#main[@]} ]; do [ "${main[$i]}" = @INIT@ ] && [ -n "$init_file" ] && main[$i]=$init_file; i=$((i+1)); done
 }
-fallback() { [ -z "$gen" ] || rm -f "$gen/users/$$"; start_tool "$1"; start_plain "$1"; }
+baseof=             # this process's entry in the whole image that a delta image runs from
+fallback() { [ -z "$gen" ] || rm -f "$gen/users/$$"; [ -z "$baseof" ] || rm -f "$baseof"; start_tool "$1"; start_plain "$1"; }
 
 # Sets gen to a generation made for other jars but otherwise equal options and project directories, or to nothing.
 # Its units are usable where they do not touch the changed jars (the JVM decides, see JarDelta); its class cache is not.
@@ -410,11 +417,16 @@ EOF
 # Sets gen to the generation of this key that is closest to this worktree. Only a heuristic: whatever is chosen,
 # the JVM compares every file by content and loads from source what differs.
 choose() {      # $1 = images/KEY
-  local g n=0 all=() newest=
+  local g b n=0 all=() newest=
   for g in "$1"/gen-*/; do
     g=${g%/}
     [ -f "$g/meta" ] && [ ! -f "$g/failed" ] || continue
     case $CLJ_IMAGE_AVOID in *":${g##*/}:"*) continue;; esac
+    if [ -f "$g/base" ]; then       # a delta image runs from its base
+      b=; { read -r b < "$g/base"; } 2>/dev/null
+      [ -f "$1/$b/meta" ] && [ ! -f "$1/$b/failed" ] || continue
+      case $CLJ_IMAGE_AVOID in *":$b:"*) continue;; esac
+    fi
     all[$n]=$g/manifest; n=$((n+1))
     if [ -z "$newest" ] || [ "$g/meta" -nt "$newest/meta" ]; then newest=$g; fi
   done
@@ -459,9 +471,16 @@ do_start() {
   { IFS= read -r msizes && read -r line && [ "$line" = end ]; } < "$meta" || fallback "image metadata is damaged"
   tooljar=${msizes%%;*}; tooljar=${tooljar#"${tooljar%%[!0-9]*}"}        # "SIZE../../../tool/KEY/img.jar;...": shared by all images
   case $tooljar in ../../../tool/*/img.jar) ;; *) fallback "image metadata is damaged";; esac
-  s=$(cd "$gen" 2>/dev/null && wc -c "$tooljar" image.jar image.idx image.cls app.aot 2>/dev/null)
+  local bg= dir=$gen jar=image.jar app=app.aot dfiles= delta=
+  if [ -f "$gen/base" ]; then
+    { read -r bg < "$gen/base"; } 2>/dev/null
+    dir=${gen%/*}/$bg; jar=../$bg/image.jar; app=../$bg/app.aot; dfiles="delta.bin delta.rm"; delta=-Dimg.delta=$gen
+    { : > "$dir/users/$$"; } 2>/dev/null || fallback "the whole image of this delta image is missing, or cannot be written"
+    baseof=$dir/users/$$
+  fi
+  s=$(cd "$gen" 2>/dev/null && wc -c "$tooljar" $jar image.idx image.cls $dfiles $app 2>/dev/null)
   s=${s//$'\n'/;}; s=${s// /}                     # wc pads to the width of the largest number
-  aot=-XX:AOTCache=$gen/app.aot
+  aot=-XX:AOTCache=$dir/app.aot
   if [ "$s" != "$msizes" ]; then
     # only the class cache may be missing or damaged without making the image useless
     local x=${s%%app.aot*} y=${msizes%%app.aot*}
@@ -471,15 +490,15 @@ do_start() {
     say "class cache missing or damaged; starting without it"
     aot=
   fi
-  [ -f "$gen/app.aot" ] || aot=                # the training run failed when this image was built
+  [ -f "$dir/app.aot" ] || aot=                # the training run failed when this image was built
   [ -z "$other" ] || aot=
-  if [ "$cmd" = check ]; then rm -f "$gen/users/$$"; [ -n "$aot" ]; exit; fi
+  if [ "$cmd" = check ]; then rm -f "$gen/users/$$" ${baseof:+"$baseof"}; [ -n "$aot" ]; exit; fi
   put_init
   export -n CLJ_IMAGE_JVM_OPTS CLJ_IMAGE_AVOID CLJ_IMAGE_OFF FASTLEIN_SELF FASTLEIN_ARGS    # for these scripts, not for the program that is started
   # no -Xss here: a thread must overflow where it would after a load from source
-  exec "$javacmd" -Xlog:disable -Xlog:all=warning:stderr "${flags[@]}" ${CLJ_IMAGE_PREDICT:+-Dimg.predict=true} --add-opens=java.base/jdk.internal.loader=ALL-UNNAMED "-Dimg.dirs=$dirs" "-Dimg.idx=$gen/image.idx" \
-    "-Dimg.preload=$preload" $aot $CLJ_IMAGE_JVM_OPTS -cp "$cache/${tooljar#../../../}:$gen/image.jar:$jars" img.Boot run "${main[@]}"
-  rm -f "$gen/users/$$"; die "cannot run $javacmd"
+  exec "$javacmd" -Xlog:disable -Xlog:all=warning:stderr "${flags[@]}" ${CLJ_IMAGE_PREDICT:+-Dimg.predict=true} ${CLJ_IMAGE_STRICT_PREFIX:+-Dimg.strict-prefix=true} --add-opens=java.base/jdk.internal.loader=ALL-UNNAMED "-Dimg.dirs=$dirs" "-Dimg.idx=$gen/image.idx" \
+    "-Dimg.preload=$preload" ${delta:+"$delta"} ${aot:+"$aot"} $CLJ_IMAGE_JVM_OPTS -cp "$cache/${tooljar#../../../}:$dir/image.jar:$jars" img.Boot run "${main[@]}"
+  rm -f "$gen/users/$$" ${baseof:+"$baseof"}; die "cannot run $javacmd"
 }
 [ "$cmd" = build ] || do_start
 
@@ -510,10 +529,11 @@ try_lock() {        # $1 = lock directory
 }
 unlock() { local pid=; { read -r pid < "$1/pid"; } 2>/dev/null; [ "$pid" != $$ ] || rm -rf "$1"; }
 
-slot= gen= published= child= baseuser=
+slot= gen= published= child= baseuser= dbaseuser=
 cleanup() {
   [ -z "$child" ] || kill "$child" 2>/dev/null
   [ -z "$baseuser" ] || rm -f "$baseuser"
+  [ -z "$dbaseuser" ] || rm -f "$dbaseuser"
   [ -n "$published" ] || [ -z "$gen" ] || rm -rf "$gen"
   rm -f "$cache/building/$$"
   [ -z "$slot" ] || unlock "$slot"
@@ -557,8 +577,26 @@ if [ -n "$gen" ]; then      # read during the whole build: registered like a REP
   baseuser=$gen/users/$$; { : > "$baseuser"; } 2>/dev/null
   if [ -f "$gen/meta" ]; then base=-Dimg.base=$gen/image.idx; fi
 fi
+# the newest whole image of this key, to build a delta image on; registered as in use before "base" pins it
+dbase=
+if [ -z "$CLJ_IMAGE_PREDICT" ] && [ "${CLJ_IMAGE_DELTA:-1}" != 0 ]; then
+  set -- "$key"/gen-*/meta
+  if [ -e "$1" ]; then
+    while IFS= read -r m; do
+      g=${m%/meta}
+      [ ! -f "$g/base" ] && [ ! -f "$g/failed" ] && [ ! -f "$g/nodelta" ] && [ -f "$g/image.jar" ] || continue
+      [ -f "$g/app.aot" ] || continue
+      dbaseuser=$g/users/$$
+      { : > "$dbaseuser"; } 2>/dev/null || continue
+      [ ! -f "$g/meta" ] || { dbase=$g; break; }
+    done <<EOF
+$(ls -t "$@")
+EOF
+  fi
+fi
 gen=$(mktemp -d "$key/gen-XXXXXXXX") || die "cannot create a directory in $key"
 mkdir "$gen/users"; echo $$ > "$gen/builder"
+[ -z "$dbase" ] || echo "${dbase##*/}" > "$gen/base" || die "cannot write $gen/base"
 tree_state > "$gen/manifest"
 
 IFS=,; set -f; pre=(); for f in $preload; do [ -z "$f" ] || pre[${#pre[@]}]=$f; done; set +f; unset IFS
@@ -573,14 +611,15 @@ if [ ! -s "$imgjar" ]; then
   rm -rf "$cache/tool/new.$$/classes"; mv "$cache/tool/new.$$" "$cache/tool/$t" && [ -s "$imgjar" ] || die "cannot write $imgjar"
 fi
 
-common=(${CLJ_IMAGE_PREDICT:+-Dimg.predict=true} --add-opens=java.base/jdk.internal.loader=ALL-UNNAMED "-Dimg.dirs=$dirs" "-Dimg.idx=$gen/image.idx" "-Dimg.preload=$preload")
+common=(${CLJ_IMAGE_PREDICT:+-Dimg.predict=true} ${CLJ_IMAGE_STRICT_PREFIX:+-Dimg.strict-prefix=true} --add-opens=java.base/jdk.internal.loader=ALL-UNNAMED "-Dimg.dirs=$dirs" "-Dimg.idx=$gen/image.idx" "-Dimg.preload=$preload")
 salt=; for f in "${flags[@]}"; do f=${f//"$project"/@P}; salt=$salt$US${f//"$phys"/@P}; done
 # -Dimg.salt: macros can read system properties, so compiled units are not shared between different options
 # the collector with the least work for the program itself: this JVM is after throughput, and nothing of it reaches the image
 gc=-XX:+UseParallelGC; case "$JAVA_TOOL_OPTIONS $JDK_JAVA_OPTIONS ${flags[*]}" in *-XX:+Use*GC*|*@*) gc=;; esac
-run "$javacmd" -Xss4m "${flags[@]}" $gc "${common[@]}" "-Dimg.salt=$salt" -Dimg.build=true $base "-javaagent:${imgjar%/img.jar}/probe.jar" -cp "$imgjar:$jars" img.Boot build "$store" "$gen" "${pre[@]}" ||
+run "$javacmd" -Xss4m "${flags[@]}" $gc "${common[@]}" "-Dimg.salt=$salt" -Dimg.build=true $base ${dbase:+"-Dimg.delta-base=$dbase"} "-Dimg.delta-max=${CLJ_IMAGE_DELTA_MAX:-15}" "-javaagent:${imgjar%/img.jar}/probe.jar" -cp "$imgjar:$jars" img.Boot build "$store" "$gen" "${pre[@]}" ||
   die "image build failed"
-[ -f "$gen/image.jar" ] && [ -f "$gen/image.idx" ] && [ -f "$gen/image.cls" ] || die "image build failed"
+{ [ -f "$gen/image.jar" ] || [ -f "$gen/delta.bin" ]; } && [ -f "$gen/image.idx" ] && [ -f "$gen/image.cls" ] || die "image build failed"
+[ -f "$gen/delta.bin" ] || rm -f "$gen/base"
 t1=$SECONDS
 
 TRAIN='(do (when (try (require (quote nrepl.server) (quote nrepl.core)) true (catch java.io.FileNotFoundException _ false))
@@ -589,14 +628,16 @@ TRAIN='(do (when (try (require (quote nrepl.server) (quote nrepl.core)) true (ca
     (with-open [c ((resolve (quote nrepl.core/connect)) :port (:port s))]
       (doseq [m [{:op "clone"} {:op "describe"} {:op "eval" :code "(+ 1 2)"}]]
         (dorun ((resolve (quote nrepl.core/message)) ((resolve (quote nrepl.core/client)) c 60000) m))))))
-  (clojure.lang.Lz/forceAll)
   (System/exit 0))'
 # JDK 27 can crash while it writes the class cache, if a thread defines a class at that moment (CDSHeapVerifier visits a
 # class without its mirror; fixed in the JDK's master). Try twice, then publish the image without a class cache, provided that it runs.
-# The lazy defs are made before the exit and by no other thread: their classes are in the cache, and none of ours is defined while it is written.
-train() { run "$javacmd" -Xss4m "${flags[@]}" "${common[@]}" -Dimg.force-delay-ms=1000000000 "-XX:ErrorFile=$cache/hs_err_training_%p.log" "${@:2}" -cp "$imgjar:$gen/image.jar:$jars" img.Boot run -e "$1"; }
-cached=
-for try in 1 2; do
+train() { run "$javacmd" -Xss4m "${flags[@]}" "${common[@]}" -Dimg.force-delay-ms=1000000000 "-XX:ErrorFile=$cache/hs_err_training_%p.log" "${@:2}" -cp "$imgjar:$run_jar:$jars" img.Boot run -e "$1"; }
+cached= run_jar=$gen/image.jar
+if [ -f "$gen/delta.bin" ]; then       # no training run, but the image must run
+  run_jar=$dbase/image.jar
+  train "$TRAIN" "-XX:AOTCache=$dbase/app.aot" "-Dimg.delta=$gen" || {
+    r=$?; : > "$dbase/nodelta"; die "the delta image does not run (exit $r); the next build writes a whole image"; }
+else for try in 1 2; do
   form=$TRAIN; [ $try -gt "${CLJ_IMAGE_TEST_TRAINFAIL:-0}" ] || form='(.halt (Runtime/getRuntime) 134)'       # for tests
   train "$form" "-XX:AOTCacheOutput=$gen/app.aot"
   r=$?
@@ -609,8 +650,13 @@ if [ -z "$cached" ]; then
   train "$TRAIN" || die "the image does not run (exit $?)"
   say "publishing the image without a class cache: it is right, but starts more slowly"
 fi
+fi
 
-sizes=$(cd "$gen" && wc -c "../../../tool/$t/img.jar" image.jar image.idx image.cls $cached)
+if [ -f "$gen/delta.bin" ]; then
+  sizes=$(cd "$gen" && wc -c "../../../tool/$t/img.jar" "../${dbase##*/}/image.jar" image.idx image.cls delta.bin delta.rm "../${dbase##*/}/app.aot")
+else
+  sizes=$(cd "$gen" && wc -c "../../../tool/$t/img.jar" image.jar image.idx image.cls $cached)
+fi
 sizes=${sizes//$'\n'/;}
 printf '%s\n' "${sizes// /}" end > "$gen/meta.tmp" && mv -f "$gen/meta.tmp" "$gen/meta" || die "cannot publish $gen"
 published=1
