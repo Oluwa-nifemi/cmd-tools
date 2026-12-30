@@ -1,0 +1,15 @@
+launcher/leinlaunch
+launcher/t/
+launcher/cross/
+launcher/src/
+__pycache__/
+*.jar
+*.aot
+launcher/ed/
+launcher/rl/
+launcher/ft/
+launcher/*.log
+launcher/mt/
+launcher/pkg/
+img/test/RESULTS.txt
+launcher/r/

@@ -1,0 +1,660 @@
+#!/bin/bash
+# clj-image build|start: build and use images of a Clojure project's namespaces, shared by all worktrees. bash 3.2 + BSD tools.
+#   clj-image build [--project DIR] [--cache DIR] [--preload ns,ns] (--cp-file F | --cp CP | --plan F) [--java PATH] [-- JVM-OPTS]
+#   clj-image start [--project DIR] [--cache DIR] [--preload ns,ns] (--cp-file F | --cp CP) [--java PATH] [JVM-OPTS --] ... see below
+#   clj-image start [the options above] [-- JVM-OPTS] -- MAIN-ARGS
+#   clj-image start [--cache DIR] --plan F            (leinlaunch plan file)
+#   clj-image F.plan                                  (as LEINLAUNCH_EXEC; cache $CLJ_IMAGE_CACHE)
+#   clj-image check|build|start F.plan CACHE          (as leinlaunch calls an image tool)
+#   clj-image clean CACHE                             (removes images of other versions of this tool that nothing uses)
+#   clj-image check [as start]                        (exit 0: start would use an image made for exactly these inputs;
+#                                                      else 1 and one line that says why not)
+# start never fails because of the image: anything doubtful means plain stock Clojure from source.
+# Environment: CLJ_IMAGE_CACHE (default ~/.cache/clj-image), CLJ_IMAGE_KEEP (generations kept, 6),
+#   CLJ_IMAGE_JOBS (simultaneous builds per machine, 2), CLJ_IMAGE_JVM_OPTS (extra options for an image start only,
+#   not part of the image key; diagnostics), CLJ_IMAGE_OFF=1 (plain Clojure), CLJ_IMAGE_OFF=tool (from source with this tool), CLJ_IMAGE_AVOID=:gen-X:gen-Y: (images not to use), CLJ_IMAGE_PREDICT=1 (reuse units by recorded dependencies; known to run old code
+#   after some edits, see test/stale_cases.sh. Without it: up to the first changed unit in load order).
+#
+# CACHE/store/units                    compiled load units, keyed by everything that was read before their load was complete
+# CACHE/images/ENVKEY/sig              everything that must be equal at build and start, apart from file contents
+# CACHE/images/ENVKEY/gen-XXXXXXXX/    one image; visible once it has "meta"; users/PID while a JVM runs from it
+# Nothing in CACHE holds a worktree's path: project directories reach the JVM only in -Dimg.dirs.
+# Start forks as little as possible (one stat; git and awk only to choose between several generations).
+{     # read as a whole before anything runs, so that the tool can be replaced while a build runs
+
+US=$'\037'
+shopt -s execfail       # a java that cannot be run is reported, not the end of the start
+self=$0
+case $self in */*) ;; *) self=./$self;; esac
+while [ -L "$self" ]; do
+  link=$(readlink "$self"); case $link in /*) self=$link;; *) self=${self%/*}/$link;; esac
+done
+TOOL=$(CDPATH= cd "${self%/*}/.." && pwd) || exit 1      # absolute: a plan changes the working directory
+
+say() { echo "clj-image: $*" >&2; }
+die() { [ "$cmd" != start ] || plain_lein "$*"; say "$*"; exit 1; }
+# Under fastlein a start that cannot reach its JVM ends in plain lein, with fastlein's arguments (only "repl :headless ..." gets here).
+start_dir=$PWD
+plain_lein() {
+  [ -n "${FASTLEIN_SELF:-}" ] || return 0
+  local p IFS=$' \t\n' a
+  set -f; a=($FASTLEIN_ARGS); set +f
+  case " $FASTLEIN_ARGS " in *" :headless "*) ;; *) a[${#a[@]}]=:headless;; esac    # our stdin may be /dev/null by now
+  echo "fastlein: $1; plain lein" >&2
+  cd "$start_dir" 2>/dev/null
+  IFS=:
+  for p in $PATH; do
+    if [ -x "$p/lein" ] && ! [ "$p/lein" -ef "$FASTLEIN_SELF" ]; then unset IFS; unset FASTLEIN_SELF FASTLEIN_ARGS; exec "$p/lein" "${a[@]}"; fi
+  done
+}
+abspath() { case $1 in /*) REPLY=$1;; .) REPLY=$PWD;; *) REPLY=$PWD/${1#./};; esac; }
+
+young() { [ -z "$(find "$1" -maxdepth 0 -mmin +1 2>/dev/null)" ]; }
+in_use() {          # $1 = generation; forgets dead users
+  local u used=1
+  if [ -f "$1/builder" ]; then { read -r u < "$1/builder"; } 2>/dev/null; kill -0 "$u" 2>/dev/null && return 0
+  elif [ ! -f "$1/meta" ] && young "$1"; then return 0; fi      # made by a build that has not written its name yet
+  for u in "$1"/users/*; do
+    [ -e "$u" ] || continue
+    if kill -0 "${u##*/}" 2>/dev/null; then used=0; else rm -f "$u"; fi
+  done
+  return $used
+}
+drop() {            # rename first, so that no start can choose it while it is removed
+  in_use "$1" && return 0
+  mv "$1" "$1.dead" 2>/dev/null || return 0
+  if in_use "$1.dead"; then mv "$1.dead" "$1"; else rm -rf "$1.dead"; fi
+}
+
+tool_sum() { cat "$TOOL"/java/img/*.java "$TOOL"/java/probe/img/probe/*.java "$TOOL"/java/clojure/lang/*.java "$TOOL"/patched/clojure/lang/*.java "$TOOL"/clj/img/*.clj "$TOOL"/build.sh | cksum; }
+LAYOUT=7      # of an image folder; part of the key
+# Removes images that this version cannot use, whatever the project, and compiled classes of this tool that no image refers to.
+clean_others() {      # $1 = cache
+  local k g s t sum refs; sum=$(tool_sum) || return 0
+  for k in "$1"/images/*/; do
+    k=${k%/}; [ -d "$k" ] || continue
+    s=; { read -r s < "$k/sig"; } 2>/dev/null
+    case $s in "$LAYOUT$US"*"$US$sum;"*) continue;; esac
+    for g in "$k"/gen-*; do
+      [ -d "$g" ] || continue
+      if in_use "$g"; then say "in use, stays: $g"; else drop "$g"; say "removed, of another version: $g"; fi
+    done
+    set -- "$1" "$k"/gen-*; [ -e "$2" ] || young "$k" || rm -rf "$k"
+  done
+  refs=$(cat "$1"/images/*/gen-*/meta 2>/dev/null)
+  for t in "$1"/tool/*/; do
+    t=${t%/}; [ -d "$t" ] || continue
+    case $refs in *"/tool/${t##*/}/img.jar"*) ;; *) young "$t" || rm -rf "$t";; esac
+  done
+}
+
+cmd=$1
+if [ "$cmd" = clean ]; then [ -d "$2" ] || die "usage: clj-image clean CACHE"; clean_others "$2"; exit 0; fi
+case $cmd in
+  build|start|check) shift
+    case $1 in *.plan) if [ $# -gt 1 ]; then case $2 in -*) ;; *) set -- --plan "$1" --cache "$2" "${@:3}";; esac; else set -- --plan "$1"; fi;; esac;;
+  *.plan) cmd=start; set -- --plan "$1";;
+  *) die "usage: clj-image build|start ...";;
+esac
+
+project= cache= preload= have_preload= cp= have_cp= cpfile= javaopt= plan=
+flags=(); main=()
+while [ $# -gt 0 ]; do
+  case $1 in
+    --) shift; break;;
+    --project|--cache|--preload|--cp-file|--cp|--java|--plan) [ $# -ge 2 ] || die "$1 needs a value";;
+    *) die "unknown option $1";;
+  esac
+  case $1 in
+    --project) project=$2;; --cache) cache=$2;; --preload) preload=$2; have_preload=1;;
+    --cp-file) cpfile=$2;; --cp) cp=$2; have_cp=1;; --java) javaopt=$2;; --plan) plan=$2;;
+  esac
+  shift 2
+done
+# rest: [JVM options [-- main args]] for start, JVM options for build
+if [ "$cmd" != build ] && [ -z "$plan" ]; then
+  found=
+  for a in "$@"; do
+    if [ -n "$found" ]; then main[${#main[@]}]=$a; elif [ "$a" = -- ]; then found=1; else flags[${#flags[@]}]=$a; fi
+  done
+  if [ -z "$found" ]; then main=("${flags[@]}"); flags=(); fi     # start ... -- MAIN-ARGS (no JVM options)
+else
+  for a in "$@"; do flags[${#flags[@]}]=$a; done
+fi
+abspath "${cache:-${CLJ_IMAGE_CACHE:-$HOME/.cache/clj-image}}"; cache=$REPLY
+store=$cache/store
+
+# ---- plan file (leinlaunch): argv, class path, init form, environment
+javacmd=
+read_plan() {
+  local line kind v text path n=0 complete= argv cpv i
+  argv=(); cpv=()
+  [ -f "$plan" ] || die "no plan file $plan"
+  while IFS= read -r line; do
+    n=$((n+1)); kind=${line%%$'\t'*}; v=${line#*$'\t'}; line=${v#*$'\t'}
+    # fields after the ones we know may be added later: ignored, like records of an unknown kind
+    case $kind in init|setenv) v=${v%%$'\t'*}$'\t'${line%%$'\t'*};; *) v=${v%%$'\t'*};; esac
+    case $kind in
+      # 2 adds lines for the launcher's own checks (root, relkey, jdk, pom, stamp). A format we do not know: the lines we
+      # do know say how to start the JVM; that is all we use of them, no image.
+      leinlaunch-plan) case $v in 1|2) ;; *) plan_unknown="plan format $v is not known";; esac;;
+      cwd) printf -v v '%b' "$v"; cd "$v" || die "plan: no directory $v"; project=$v;;
+      arg) printf -v v '%b' "$v"; argv[${#argv[@]}]=$v;;
+      cp) printf -v v '%b' "$v"; cpv[${#cpv[@]}]=$v;;
+      init) path=${v%%$'\t'*}; text=${v#*$'\t'}; printf -v path '%b' "$path"; printf -v init_text '%b' "$text"; init_path=$path;;
+      setenv) path=${v%%$'\t'*}; text=${v#*$'\t'}; printf -v text '%b' "$text"; export "$path=$text";;
+      unsetenv) unset "$v";;
+      end) complete=1;;
+    esac
+    [ $n -gt 1 ] || [ "$kind" = leinlaunch-plan ] || die "$plan is not a plan file"
+  done < "$plan"
+  [ -n "$complete$plan_unknown" ] && [ ${#argv[@]} -gt 1 ] || die "plan file $plan is incomplete"
+  local IFS=:; cp="${cpv[*]}"; unset IFS; have_cp=1; javacmd=${argv[0]}; plan_argv=("${argv[@]}")
+  # split argv: java [-classpath @CP@] flags clojure.main args
+  flags=(); main=(); plan_odd=1
+  local seen=
+  i=1
+  while [ $i -lt ${#argv[@]} ]; do
+    v=${argv[$i]}
+    if [ -n "$seen" ]; then main[${#main[@]}]=$v
+    elif [ "$v" = clojure.main ]; then seen=1
+    elif { [ "$v" = -classpath ] || [ "$v" = -cp ]; } && [ "${argv[$((i+1))]}" = @CP@ ]; then i=$((i+1)); plan_odd=
+    else flags[${#flags[@]}]=$v
+    fi
+    i=$((i+1))
+  done
+  [ -n "$seen" ] || plan_odd=1
+  [ -z "$plan_odd" ] || plan_odd="unexpected command line in the plan"
+  [ -z "$plan_unknown" ] || plan_odd=$plan_unknown
+}
+
+write_init() {      # only for start: lein's form deletes the file when it exits
+  [ -n "$init_text" ] || return 0
+  local f old
+  f=${TMPDIR:-/tmp}; f=${f%/}/clj-image-init.$$.$RANDOM$RANDOM.clj
+  old=$(umask); umask 077; set -C
+  printf '%s' "${init_text//"$init_path"/$f}" > "$f" || die "cannot write $f"
+  set +C; umask "$old"
+  init_file=$f
+}
+
+init_text= init_path= init_file= plan_odd= plan_unknown=
+[ -z "$plan" ] || read_plan
+if [ -n "$cpfile" ]; then
+  [ -f "$cpfile" ] || die "no class path file $cpfile"
+  cp=; while IFS= read -r line || [ -n "$line" ]; do cp=$cp$line; done < "$cpfile"; have_cp=1
+fi
+[ -n "$have_cp" ] && [ -n "$cp" ] || die "no class path (--cp-file, --cp or --plan)"
+if [ -n "$project" ] && [ -z "$plan" ]; then cd "$project" || die "no project directory $project"; fi
+project=$PWD
+
+# ---- java
+find_java() {
+  if [ -n "$javaopt" ]; then javacmd=$javaopt
+  elif [ -z "$javacmd" ]; then
+    if [ -n "$JAVA_HOME" ]; then javacmd=$JAVA_HOME/bin/java
+    else
+      local d IFS=:
+      for d in $PATH; do [ -x "${d:-.}/java" ] && { javacmd=${d:-.}/java; break; }; done
+    fi
+  fi
+  case $javacmd in */*) ;; "") die "no java found";; *) javacmd=$(command -v "$javacmd") || die "no java found";; esac
+}
+find_java
+
+# ---- class path: project directories first, then jars
+# jars: as given to the JVM (inside the project: relative to it, so that worktrees agree). dirs: as given. rel: for the key.
+jars= dirs= rel= order_bad= has_clojure= jarv=()
+split_cp() {      # collects arrays and joins once: appending to a long string in a loop is quadratic
+  local e r IFS=: dirv=() relv=()
+  phys=$(pwd -P)        # reached through a symlink, the class path may name the project by its real path
+  set -f
+  for e in $cp; do
+    [ -n "$e" ] || e=.
+    case $e in
+      *'*'*) order_bad="class path has a wildcard";;
+      *.jar|*.zip)
+         case $e in "$project"/*) e=${e#"$project"/};; "$phys"/*) e=${e#"$phys"/};; esac
+         jarv[${#jarv[@]}]=$e; relv[${#relv[@]}]=$e
+         case $e in */clojure-1.12.7.jar|clojure-1.12.7.jar) has_clojure=1;; esac;;
+      *) if [ -f "$e" ]; then order_bad="class path has a file that is not a jar"; fi
+         [ ${#jarv[@]} = 0 ] || order_bad="class path has a directory after a jar"
+         dirv[${#dirv[@]}]=$e
+         case $e in "$project") r=@P;; "$project"/*) r=@P${e#"$project"};; "$phys") r=@P;; "$phys"/*) r=@P${e#"$phys"};; /*|*..*) r=@X;; *) r=@P/${e#./};; esac
+         relv[${#relv[@]}]=$r;;
+    esac
+  done
+  set +f
+  jars="${jarv[*]}" dirs="${dirv[*]}" rel="${relv[*]}"
+  [ -n "$has_clojure" ] || order_bad="the class path does not have clojure-1.12.7.jar"
+}
+split_cp
+
+# a macOS /usr/bin/java stub or a version manager's shim does not identify the JDK
+real_java() {
+  local two=
+  if [ "$javacmd" = /usr/bin/java ] && [ -x /usr/libexec/java_home ]; then
+    local h=${JAVA_HOME:-$(/usr/libexec/java_home 2>/dev/null)}; [ -n "$h" ] && javacmd=$h/bin/java
+  fi
+  { read -r -n 2 two < "$javacmd"; } 2>/dev/null
+  [ "$two" != '#!' ] || order_bad="$javacmd is a script; use --java or JAVA_HOME"
+}
+real_java
+
+# What lein's form is going to load anyway, in its order: (clojure.core/require (quote NS)) and (var NS/NAME), the middleware.
+# Nothing else is preloaded with a plan, so the REPL has the namespaces that it has without an image.
+plan_preload() {
+  local t=$init_text n part found=nrepl.server
+  for part in '(clojure.core/require (quote ' '(var '; do
+    t=$init_text
+    while :; do
+      case $t in *"$part"*) ;; *) break;; esac
+      t=${t#*"$part"}; n=${t%%[!A-Za-z0-9.*+!_?\<\>=-]*}
+      case $part${t#"$n"} in '(var /'*|'(clojure.core/require (quote )'*) ;; *) continue;; esac
+      case $n in user|clojure.core|clojure.core.*|''|*[*]*) continue;; *.*) ;; *) continue;; esac
+      case ,$found, in *",$n,"*) ;; *) found=$found,$n;; esac
+    done
+  done
+  preload=$found
+}
+have_preload_default() {
+  [ -z "$have_preload" ] || return 0
+  if [ -n "$plan" ] && [ -n "$init_text" ]; then plan_preload; return 0; fi
+  case $jars in *cider-nrepl*) preload=nrepl.server,cider.nrepl;; */nrepl-[0-9]*|nrepl-[0-9]*) preload=nrepl.server;; esac
+}
+have_preload_default
+
+# The image key: one line with everything that must be equal at build and start, apart from project file contents:
+# java launcher and every jar (inode, size, mtime), the content of this tool, class path, JVM options, preload list, locale.
+signature() {
+  local f s st files=() tool; TOOLSUM=
+  files=("$javacmd")
+  case $OSTYPE in darwin*|*bsd*) fmt=(-f '%i %z %m');; *) fmt=(-c '%i %s %Y');; esac
+  st=$(/usr/bin/stat -L "${fmt[@]}" "${files[@]}" "${jarv[@]}" 2>/dev/null) || return 1
+  # content, not time: another copy of the same version finds the same images
+  tool=$(tool_sum) || return 1
+  # Only language and region matter: Java has used UTF-8 whatever the locale says since 18, and Python, for one, sets
+  # LC_CTYPE=C.UTF-8 for the programs it starts.
+  local loc=${LC_ALL:-${LC_CTYPE:-$LANG}}; loc=${loc%%.*}
+  case $loc in ''|POSIX|UTF-8) loc=C;; esac
+  s="$LAYOUT$US$rel$US$preload$US${JDK_JAVA_OPTIONS}$US${JAVA_TOOL_OPTIONS}$US$loc$US$javacmd${CLJ_IMAGE_PREDICT:+ predict}"
+  for f in "${flags[@]}"; do f=${f//"$project"/@P}; s=$s$US${f//"$phys"/@P}; done
+  # join the lines with IFS: bash 3.2 substitutes in long strings very slowly
+  local IFS=$'\n'; set -f; files=($st); set +f; IFS=';'
+  s="$s$US$tool;${files[*]}"
+  SIG=$s; TOOLSUM=$tool
+}
+# Sets imgjar to the place of this tool's own classes, compiled for this JDK and Clojure; shared by all images.
+tool_jar() {
+  local f t
+  cljjars=
+  for f in "${jarv[@]}"; do
+    case ${f##*/} in clojure-[0-9]*.jar|spec.alpha-[0-9]*.jar|core.specs.alpha-[0-9]*.jar) cljjars=$cljjars${cljjars:+:}$f;; esac
+  done
+  local IFS=:; set -f
+  t=$({ echo "$TOOLSUM;$cljjars"; /usr/bin/stat -L "${fmt[@]}" "$javacmd" $cljjars; } | cksum); set +f
+  t=${t// /-}; imgjar=$cache/tool/$t/img.jar
+}
+
+# ================================================================ start
+start_plain() {
+  [ "$cmd" != check ] || die "$1"
+  [ -z "$1" ] || say "$1; loading from source"
+  if [ -n "$plan" ]; then
+    write_init
+    local a i=0 args=()
+    for a in "${plan_argv[@]}"; do
+      if [ $i = 0 ]; then a=$javacmd
+      elif [ "$a" = @CP@ ]; then a=$cp
+      elif [ "$a" = @INIT@ ] && [ -n "$init_file" ]; then a=$init_file
+      fi
+      args[$i]=$a; i=$((i+1))
+    done
+    # Plain Clojure cannot say that it came up. Where no process looks after it (no img.report), it counts as up: nothing of ours can make it die.
+    a=${CLJ_IMAGE_JVM_OPTS##*-Dimg.up=}
+    case "$CLJ_IMAGE_OFF:$CLJ_IMAGE_JVM_OPTS" in (1:*|*-Dimg.report=*) ;; (*-Dimg.up=*) { : > "${a%% *}"; } 2>/dev/null;; esac
+    export -n FASTLEIN_SELF FASTLEIN_ARGS CLJ_IMAGE_JVM_OPTS CLJ_IMAGE_AVOID CLJ_IMAGE_OFF
+    exec "${args[@]}"
+    die "cannot run $javacmd"
+  fi
+  export -n FASTLEIN_SELF FASTLEIN_ARGS
+  exec "$javacmd" "${flags[@]}" -cp "$cp" clojure.main "${main[@]}"
+  die "cannot run $javacmd"
+}
+
+# From source, but with this tool's compiler, which is faster: no image, none of its classes, no class cache. Returns if that cannot be done.
+start_tool() {
+  [ "$cmd" = start ] && [ "$CLJ_IMAGE_OFF" != 1 ] && [ -n "$TOOLSUM" ] || return 0
+  tool_jar; [ -s "$imgjar" ] || return 0
+  [ -z "$1" ] || say "$1; loading from source"
+  put_init
+  export -n CLJ_IMAGE_JVM_OPTS CLJ_IMAGE_AVOID CLJ_IMAGE_OFF FASTLEIN_SELF FASTLEIN_ARGS
+  exec "$javacmd" "${flags[@]}" --add-opens=java.base/jdk.internal.loader=ALL-UNNAMED -Dimg.noimage=true "-Dimg.dirs=$dirs" "-Dimg.preload=$preload" \
+    $CLJ_IMAGE_JVM_OPTS -cp "$imgjar:$jars" img.Boot run "${main[@]}"
+  die "cannot run $javacmd"
+}
+put_init() {
+  [ -n "$plan" ] || return 0
+  write_init
+  local i=0
+  while [ $i -lt ${#main[@]} ]; do [ "${main[$i]}" = @INIT@ ] && [ -n "$init_file" ] && main[$i]=$init_file; i=$((i+1)); done
+}
+fallback() { [ -z "$gen" ] || rm -f "$gen/users/$$"; start_tool "$1"; start_plain "$1"; }
+
+# Sets gen to a generation made for other jars but otherwise equal options and project directories, or to nothing.
+# Its units are usable where they do not touch the changed jars (the JVM decides, see JarDelta); its class cache is not.
+related() {      # $1 = signature
+  local d s want have best= n min=
+  sig_parts "$1"; want=$REPLY
+  gen=
+  for d in "$cache"/images/*/; do
+    { read -r s < "${d}sig"; } 2>/dev/null || continue
+    [ "$s" != "$1" ] || continue
+    sig_parts "$s"; [ "$REPLY" = "$want" ] || continue
+    for g in "$d"gen-*/meta; do
+      [ -f "$g" ] || continue
+      if [ -z "$best" ] || [ "$g" -nt "$best" ]; then best=$g; min=$s; fi
+    done
+  done
+  [ -z "$best" ] || gen=${best%/meta}
+  [ -z "$best" ] || [ "$cmd" = build ] || { explain "$1" "$min"; say "no image of its own; using a related one without its JDK class cache, which is slower ($REPLY)"; }
+}
+# Sets REPLY to what differs between two signatures that are equal apart from jars, java and tool: $1 = this start, $2 = the image
+explain() {
+  local IFS=$US a b ja jb fa fb i=0 n=0 first=
+  set -f; a=($1); b=($2)
+  IFS=:; ja=(${a[1]}); jb=(${b[1]})
+  IFS=';'; fa=(${a[${#a[@]}-1]}); fb=(${b[${#b[@]}-1]}); set +f; unset IFS
+  if [ "${a[1]}" != "${b[1]}" ]; then
+    while [ $i -lt ${#ja[@]} ] || [ $i -lt ${#jb[@]} ]; do
+      if [ "${ja[$i]}" != "${jb[$i]}" ]; then n=$((n+1)); [ -n "$first" ] || first="here ${ja[$i]:-nothing}, there ${jb[$i]:-nothing}"; fi
+      i=$((i+1))
+    done
+    REPLY="class path of ${#ja[@]} entries, the image's has ${#jb[@]}; $n positions differ, the first: $first"
+  elif [ "${fa[0]}" != "${fb[0]}" ]; then REPLY="another version of clj-image"
+  elif [ "${fa[1]}" != "${fb[1]}" ]; then REPLY="another java"
+  else
+    i=2; while [ $i -lt ${#fa[@]} ]; do [ "${fa[$i]}" = "${fb[$i]}" ] || n=$((n+1)); i=$((i+1)); done
+    REPLY="$n jar(s) with the same path were replaced"
+  fi
+}
+# Sets REPLY to the part of a signature that has nothing to do with jars.
+sig_parts() {
+  local IFS=$US f r= i=0 e n
+  set -f; f=($1); set +f
+  n=${#f[@]}
+  IFS=:; set -f
+  for e in ${f[1]}; do case $e in *.jar|*.zip) break;; *) r=$r:$e;; esac; done
+  set +f
+  i=2; while [ $i -lt $((n-1)) ]; do r=$r$US${f[$i]}; i=$((i+1)); done
+  REPLY=$r
+}
+
+# "hash path" of every file of the working tree that git knows or would add: the index, corrected for what is dirty.
+tree_state() {
+  local f have=() gone=()
+  while IFS= read -r f; do
+    [ -z "$f" ] || if [ -f "$f" ]; then have[${#have[@]}]=$f; else gone[${#gone[@]}]=$f; fi
+  done <<EOF
+$(git ls-files -m -o --exclude-standard . 2>/dev/null)
+EOF
+  { git ls-files -s . 2>/dev/null; echo
+    [ ${#have[@]} = 0 ] || printf '%s\n' "${have[@]}"; echo
+    [ ${#gone[@]} = 0 ] || printf '%s\n' "${gone[@]}"; echo
+    [ ${#have[@]} = 0 ] || git hash-object -- "${have[@]}" 2>/dev/null
+  } | awk 'length($0)==0 {part++; next}
+    part==0 {h=$2; sub(/^[^\t]*\t/, ""); at[$0]=h}  part==1 {name[++n]=$0}  part==2 {delete at[$0]}  part==3 {at[name[++m]]=$0}
+    END {for (p in at) print at[p], p}'
+}
+
+# Sets gen to the generation of this key that is closest to this worktree. Only a heuristic: whatever is chosen,
+# the JVM compares every file by content and loads from source what differs.
+choose() {      # $1 = images/KEY
+  local g n=0 all=() newest=
+  for g in "$1"/gen-*/; do
+    g=${g%/}
+    [ -f "$g/meta" ] && [ ! -f "$g/failed" ] || continue
+    case $CLJ_IMAGE_AVOID in *":${g##*/}:"*) continue;; esac
+    all[$n]=$g/manifest; n=$((n+1))
+    if [ -z "$newest" ] || [ "$g/meta" -nt "$newest/meta" ]; then newest=$g; fi
+  done
+  gen=$newest
+  [ $n -gt 1 ] || return 0
+  # files that differ between this worktree and the one each image was built from
+  local d f best= min= dist
+  dist=$(tree_state | awk 'FILENAME=="-"{cur[$0]=1; n++; next} {t[FILENAME]++; if ($0 in cur) m[FILENAME]++}
+  END { if (n) for (i=2; i<ARGC; i++) { f=ARGV[i]; print n-m[f]+t[f]-m[f], f } }' - "${all[@]}" 2>/dev/null)
+  while read -r d f; do
+    f=${f%/manifest}
+    if [ -z "$min" ] || [ $d -lt $min ] || { [ $d = $min ] && [ "$f/meta" -nt "$best/meta" ]; }; then min=$d; best=$f; fi
+  done <<EOF
+$dist
+EOF
+  [ -z "$best" ] || gen=$best
+}
+
+do_start() {
+  local d s key= meta msizes line aot
+  [ -z "$order_bad" ] || start_plain "$order_bad"
+  [ -z "$plan_odd" ] || start_plain "$plan_odd"
+  if [ -n "$CLJ_IMAGE_OFF" ]; then      # 1: plain Clojure; tool: no image, but this tool's compiler
+    [ "$CLJ_IMAGE_OFF" = 1 ] || ! signature || start_tool ""
+    start_plain ""
+  fi
+  signature || fallback "a class path entry or java is missing"
+  for d in "$cache"/images/*/; do
+    { read -r s < "${d}sig"; } 2>/dev/null && [ "$s" = "$SIG" ] && { key=${d%/}; break; }
+  done
+  local other=
+  if [ -n "$key" ]; then choose "$key"
+  else
+    [ -z "$CLJ_IMAGE_PREDICT" ] || related "$SIG"; other=1
+    [ -n "$gen" ] || fallback "no image for this class path, java and options in $cache"
+  fi
+  [ -n "$gen" ] || fallback "no finished image in $key"
+  meta=$gen/meta
+  [ "$cmd" != check ] || [ -z "$other" ] || exit 1       # related() has said what differs
+  # registering keeps a later build from removing this generation while this process (same pid after exec) runs
+  { : > "$gen/users/$$"; } 2>/dev/null || fallback "cannot write in $gen"
+  { IFS= read -r msizes && read -r line && [ "$line" = end ]; } < "$meta" || fallback "image metadata is damaged"
+  tooljar=${msizes%%;*}; tooljar=${tooljar#"${tooljar%%[!0-9]*}"}        # "SIZE../../../tool/KEY/img.jar;...": shared by all images
+  case $tooljar in ../../../tool/*/img.jar) ;; *) fallback "image metadata is damaged";; esac
+  s=$(cd "$gen" 2>/dev/null && wc -c "$tooljar" image.jar image.idx image.cls app.aot 2>/dev/null)
+  s=${s//$'\n'/;}; s=${s// /}                     # wc pads to the width of the largest number
+  aot=-XX:AOTCache=$gen/app.aot
+  if [ "$s" != "$msizes" ]; then
+    # only the class cache may be missing or damaged without making the image useless
+    local x=${s%%app.aot*} y=${msizes%%app.aot*}
+    x=${x%;*}; y=${y%;*}
+    case $s in *img.jar*image.jar*image.idx*image.cls*) ;; *) fallback "image is damaged (file missing)";; esac
+    [ "$x" = "$y" ] || fallback "image is damaged (file size)"
+    say "class cache missing or damaged; starting without it"
+    aot=
+  fi
+  [ -f "$gen/app.aot" ] || aot=                # the training run failed when this image was built
+  [ -z "$other" ] || aot=
+  if [ "$cmd" = check ]; then rm -f "$gen/users/$$"; [ -n "$aot" ]; exit; fi
+  put_init
+  export -n CLJ_IMAGE_JVM_OPTS CLJ_IMAGE_AVOID CLJ_IMAGE_OFF FASTLEIN_SELF FASTLEIN_ARGS    # for these scripts, not for the program that is started
+  # no -Xss here: a thread must overflow where it would after a load from source
+  exec "$javacmd" -Xlog:disable -Xlog:all=warning:stderr "${flags[@]}" ${CLJ_IMAGE_PREDICT:+-Dimg.predict=true} --add-opens=java.base/jdk.internal.loader=ALL-UNNAMED "-Dimg.dirs=$dirs" "-Dimg.idx=$gen/image.idx" \
+    "-Dimg.preload=$preload" $aot $CLJ_IMAGE_JVM_OPTS -cp "$cache/${tooljar#../../../}:$gen/image.jar:$jars" img.Boot run "${main[@]}"
+  rm -f "$gen/users/$$"; die "cannot run $javacmd"
+}
+[ "$cmd" = build ] || do_start
+
+# ================================================================ build
+[ -z "$order_bad" ] || die "cannot build: $order_bad"
+[ -z "$plan_odd" ] || die "cannot build: $plan_odd"
+mkdir -p "$cache/images" "$cache/building" "$store" || exit 1
+signature || die "a class path entry or java is missing"
+sig=$SIG
+
+owner_dead() {      # $1 = lock directory
+  local pid=
+  { read -r pid < "$1/pid"; } 2>/dev/null
+  if [ -n "$pid" ]; then ! kill -0 "$pid" 2>/dev/null
+  else [ -n "$(find "$1" -maxdepth 0 -mmin +1 2>/dev/null)" ]     # died between mkdir and writing the pid
+  fi
+}
+try_lock() {        # $1 = lock directory
+  if mkdir "$1" 2>/dev/null; then echo $$ > "$1/pid"; return 0; fi
+  owner_dead "$1" || return 1
+  # one process at a time may remove a stale lock, after looking again
+  if mkdir "$1.steal" 2>/dev/null; then
+    if owner_dead "$1"; then say "removing stale lock $1"; rm -rf "$1"; fi
+    rmdir "$1.steal"
+  elif [ -n "$(find "$1.steal" -maxdepth 0 -mmin +1 2>/dev/null)" ]; then rmdir "$1.steal" 2>/dev/null
+  fi
+  mkdir "$1" 2>/dev/null && echo $$ > "$1/pid"
+}
+unlock() { local pid=; { read -r pid < "$1/pid"; } 2>/dev/null; [ "$pid" != $$ ] || rm -rf "$1"; }
+
+slot= gen= published= child= baseuser=
+cleanup() {
+  [ -z "$child" ] || kill "$child" 2>/dev/null
+  [ -z "$baseuser" ] || rm -f "$baseuser"
+  [ -n "$published" ] || [ -z "$gen" ] || rm -rf "$gen"
+  rm -f "$cache/building/$$"
+  [ -z "$slot" ] || unlock "$slot"
+  unlock "$cache/gc.lock"
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM HUP
+
+# one of CLJ_IMAGE_JOBS slots: a build takes several GB
+waited=
+while [ -z "$slot" ]; do
+  i=1
+  while [ $i -le ${CLJ_IMAGE_JOBS:-2} ]; do
+    if try_lock "$cache/slot-$i"; then slot=$cache/slot-$i; break; fi
+    i=$((i+1))
+  done
+  [ -n "$slot" ] && break
+  [ -n "$waited" ] || say "waiting for another build"
+  waited=1; sleep 1
+done
+# register as a user of the store; the collector removes nothing while a builder is registered
+while :; do
+  : > "$cache/building/$$"
+  [ ! -d "$cache/gc.lock" ] && break
+  rm -f "$cache/building/$$"
+  try_lock "$cache/gc.lock" && unlock "$cache/gc.lock"    # recovers a dead collector's lock
+  sleep 1
+done
+# run in the background and wait, so that a signal reaches the trap and the JVM does not outlive the locks
+run() { "$@" </dev/null & child=$!; wait $child; local r=$?; child=; return $r; }
+
+k=$(printf %s "$sig" | cksum); k=${k// /-}
+key=$cache/images/$k
+mkdir -p "$key" || die "cannot create $key"
+printf '%s\n' "$sig" > "$key/sig.$$" && mv -f "$key/sig.$$" "$key/sig" || die "cannot write $key/sig"
+gen=; choose "$key"; [ -n "$gen" ] || [ -z "$CLJ_IMAGE_PREDICT" ] || related "$sig"
+rm -rf "$cache"/fresh.*      # of older versions
+# units that were complete before anything different was read are taken from that image
+base=
+if [ -n "$gen" ]; then      # read during the whole build: registered like a REPL, so that another build does not remove it
+  baseuser=$gen/users/$$; { : > "$baseuser"; } 2>/dev/null
+  if [ -f "$gen/meta" ]; then base=-Dimg.base=$gen/image.idx; fi
+fi
+gen=$(mktemp -d "$key/gen-XXXXXXXX") || die "cannot create a directory in $key"
+mkdir "$gen/users"; echo $$ > "$gen/builder"
+tree_state > "$gen/manifest"
+
+IFS=,; set -f; pre=(); for f in $preload; do [ -z "$f" ] || pre[${#pre[@]}]=$f; done; set +f; unset IFS
+javabin=${javacmd%/java}/
+[ -x "${javabin}javac" ] || javabin=$("$javacmd" -XshowSettings:properties -version 2>&1 | sed -n 's/^ *java\.home = //p')/bin/
+# This tool's own classes are compiled once and shared by all images. A new jar is a new program to the security check of a managed
+# Mac, so none is written unless its content changes.
+tool_jar; t=${imgjar%/img.jar}; t=${t##*/}; t0=$SECONDS
+if [ ! -s "$imgjar" ]; then
+  mkdir -p "$cache/tool"; rm -rf "$cache/tool/$t"
+  JAVA_HOME=${javabin%/bin/} run "$TOOL/build.sh" "$cljjars" "$cache/tool/new.$$" || { rm -rf "$cache/tool/new.$$"; die "compiling clj-image failed"; }
+  rm -rf "$cache/tool/new.$$/classes"; mv "$cache/tool/new.$$" "$cache/tool/$t" && [ -s "$imgjar" ] || die "cannot write $imgjar"
+fi
+
+common=(${CLJ_IMAGE_PREDICT:+-Dimg.predict=true} --add-opens=java.base/jdk.internal.loader=ALL-UNNAMED "-Dimg.dirs=$dirs" "-Dimg.idx=$gen/image.idx" "-Dimg.preload=$preload")
+salt=; for f in "${flags[@]}"; do f=${f//"$project"/@P}; salt=$salt$US${f//"$phys"/@P}; done
+# -Dimg.salt: macros can read system properties, so compiled units are not shared between different options
+# the collector with the least work for the program itself: this JVM is after throughput, and nothing of it reaches the image
+gc=-XX:+UseParallelGC; case "$JAVA_TOOL_OPTIONS $JDK_JAVA_OPTIONS ${flags[*]}" in *-XX:+Use*GC*|*@*) gc=;; esac
+run "$javacmd" -Xss4m "${flags[@]}" $gc "${common[@]}" "-Dimg.salt=$salt" -Dimg.build=true $base "-javaagent:${imgjar%/img.jar}/probe.jar" -cp "$imgjar:$jars" img.Boot build "$store" "$gen" "${pre[@]}" ||
+  die "image build failed"
+[ -f "$gen/image.jar" ] && [ -f "$gen/image.idx" ] && [ -f "$gen/image.cls" ] || die "image build failed"
+t1=$SECONDS
+
+TRAIN='(do (when (try (require (quote nrepl.server) (quote nrepl.core)) true (catch java.io.FileNotFoundException _ false))
+  (let [h (try (deref (requiring-resolve (quote cider.nrepl/cider-nrepl-handler))) (catch java.io.FileNotFoundException _ nil))
+        start (resolve (quote nrepl.server/start-server)) s (if h (start :handler h) (start))]
+    (with-open [c ((resolve (quote nrepl.core/connect)) :port (:port s))]
+      (doseq [m [{:op "clone"} {:op "describe"} {:op "eval" :code "(+ 1 2)"}]]
+        (dorun ((resolve (quote nrepl.core/message)) ((resolve (quote nrepl.core/client)) c 60000) m))))))
+  (clojure.lang.Lz/forceAll)
+  (System/exit 0))'
+# JDK 27 can crash while it writes the class cache, if a thread defines a class at that moment (CDSHeapVerifier visits a
+# class without its mirror; fixed in the JDK's master). Try twice, then publish the image without a class cache, provided that it runs.
+# The lazy defs are made before the exit and by no other thread: their classes are in the cache, and none of ours is defined while it is written.
+train() { run "$javacmd" -Xss4m "${flags[@]}" "${common[@]}" -Dimg.force-delay-ms=1000000000 "-XX:ErrorFile=$cache/hs_err_training_%p.log" "${@:2}" -cp "$imgjar:$gen/image.jar:$jars" img.Boot run -e "$1"; }
+cached=
+for try in 1 2; do
+  form=$TRAIN; [ $try -gt "${CLJ_IMAGE_TEST_TRAINFAIL:-0}" ] || form='(.halt (Runtime/getRuntime) 134)'       # for tests
+  train "$form" "-XX:AOTCacheOutput=$gen/app.aot"
+  r=$?
+  rm -f "$gen"/app.aot.config "$gen"/*.aotconf
+  if [ $r = 0 ] && [ -f "$gen/app.aot" ]; then cached=app.aot; break; fi
+  rm -f "$gen/app.aot"
+  say "training run failed (exit $r), attempt $try of 2"
+done
+if [ -z "$cached" ]; then
+  train "$TRAIN" || die "the image does not run (exit $?)"
+  say "publishing the image without a class cache: it is right, but starts more slowly"
+fi
+
+sizes=$(cd "$gen" && wc -c "../../../tool/$t/img.jar" image.jar image.idx image.cls $cached)
+sizes=${sizes//$'\n'/;}
+printf '%s\n' "${sizes// /}" end > "$gen/meta.tmp" && mv -f "$gen/meta.tmp" "$gen/meta" || die "cannot publish $gen"
+published=1
+rm -f "$gen/builder"
+
+# collect: one collector at a time
+[ -z "$baseuser" ] || { rm -f "$baseuser"; baseuser=; }      # the image whose units were taken is not needed any more
+if try_lock "$cache/gc.lock"; then
+  # an image of the same files under the same key is superseded
+  for g in "$key"/gen-*; do
+    [ "$g" != "$gen" ] && [ -s "$g/manifest" ] && [ -f "$g/meta" ] &&
+      [ "$(sort "$g/manifest")" = "$(sort "$gen/manifest")" ] && drop "$g"
+  done
+  # keep the newest CLJ_IMAGE_KEEP images and whatever is in use; remove what unfinished builds left
+  n=0
+  set -- "$cache"/images/*/gen-*/meta
+  if [ -e "$1" ]; then
+    while IFS= read -r m; do
+      n=$((n+1)); [ $n -le ${CLJ_IMAGE_KEEP:-6} ] || drop "${m%/meta}"
+    done <<EOF
+$(ls -t "$@")
+EOF
+  fi
+  for g in "$cache"/images/*/gen-*; do [ ! -d "$g" ] || [ -f "$g/meta" ] || drop "$g"; done
+  clean_others "$cache"
+  for g in "$cache"/images/*; do set -- "$g"/gen-*; [ -e "$1" ] || [ "$g" = "$key" ] || young "$g" || rm -rf "$g"; done
+  # store entries that no image refers to; not while another builder may be about to use them
+  rm -f "$cache/building/$$"
+  busy=
+  for u in "$cache"/building/*; do
+    [ -e "$u" ] || continue
+    if kill -0 "${u##*/}" 2>/dev/null; then busy=1; else rm -f "$u"; fi
+  done
+  if [ -z "$busy" ]; then
+    keep=$cache/keep.$$
+    cat "$cache"/images/*/gen-*/units > "$keep" 2>/dev/null
+    for d in units; do
+      (cd "$store/$d" && ls | awk -v d="$d" 'FILENAME!="-"{k[$1 " " $2]=1; next} !((d " " $0) in k)' "$keep" - | while IFS= read -r e; do rm -rf "./$e"; done)
+    done
+    rm -rf "$store"/tmp/* "$store/deps" "$keep"
+  fi
+  unlock "$cache/gc.lock"
+fi
+say "seconds: $((t1-t0)) loading and compiling all units, $((SECONDS-t1)) class cache of the JDK"
+say "image published: $gen"
+exit 0
+}

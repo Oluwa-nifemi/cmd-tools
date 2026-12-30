@@ -50,4 +50,4 @@ Snapshots are rebuilt in the background when files have been quiet for 60s and
 when a REPL stops. A build takes 1-2 minutes, so a Java process using CPU
 after an edit is normal. Do not kill it.
 
-Source, rebuild and undo steps: `~/Documents/work/clj-speed/README.md`.
+Source, rebuild and undo steps: `~/Documents/work/cmd-tools/clj-speed/README.md`.

@@ -1,0 +1,36 @@
+#!/bin/bash
+# fastlein ARGS...     the same arguments as lein. "fastlein repl :headless" is the fast start; every other task is plain lein.
+# fastlein :status | :on | :off | :prepare | :uninstall     (see control)
+# Whatever goes wrong here ends in plain lein with the same arguments. FASTLEIN_OFF=1 or "fastlein :off" means plain lein always.
+shopt -s execfail
+self=${BASH_SOURCE[0]}
+while [ -L "$self" ]; do l=$(readlink "$self"); case $l in /*) self=$l ;; *) self=$(dirname "$self")/$l ;; esac; done
+d=$(CDPATH= cd "$(dirname "$self")" && pwd)
+case ${1:-} in :status|:on|:off|:prepare|:upgrade|:uninstall) exec bash "$d/control" "$@"; exit 1 ;; esac
+
+plain() {
+  [ -z "${1:-}" ] || echo "fastlein: $1; plain lein" >&2
+  local p IFS=:
+  for p in $PATH; do
+    # the first lein that is not a link to this file
+    if [ -x "$p/lein" ] && ! [ "$p/lein" -ef "$self" ]; then unset IFS; exec "$p/lein" "${args[@]}"; fi
+  done
+  echo "fastlein: no lein on PATH" >&2; exit 127
+}
+args=("$@")
+case " $* " in *" repl "*) ;; *) plain ;; esac
+[ -z "${FASTLEIN_OFF:-}" ] && [ ! -e "$d/off" ] || plain "switched off"
+[ -x "$d/leinlaunch" ] && [ -x "$d/img/bin/clj-image" ] || plain "not completely installed in $d"
+# bash would run a damaged program as a shell script, so look at its first bytes (Linux, macOS)
+program() { local LC_ALL=C m=; IFS= read -r -n 4 m <"$1" 2>/dev/null; case $m in $'\177ELF'|$'\317\372\355\376') return 0 ;; esac; return 1; }
+program "$d/leinlaunch" || plain "$d/leinlaunch is damaged (install again)"
+cache=${FASTLEIN_CACHE:-${HOME:-/nonexistent}/.cache/fastlein}
+mkdir -p "$cache" 2>/dev/null && [ -w "$cache" ] || plain "cannot write to $cache"
+export FASTLEIN_SELF=$self FASTLEIN_ARGS="$*"        # for clj-image, should its start fail before the JVM runs
+export LEINLAUNCH_CACHE=$cache/plans LEINLAUNCH_IMAGE_HOME=$cache/images LEINLAUNCH_IMAGE_TOOL=$d/img/bin/clj-image
+# Behind the start, in a process group of its own: an image of the newest main branch commit, if there is none yet.
+if [ -z "${FASTLEIN_NO_PREPARE:-}${LEINLAUNCH_NO_BUILD:-}" ]; then
+  set -m; bash "$d/control" :prepare --behind </dev/null >/dev/null 2>&1 & set +m; disown 2>/dev/null
+fi
+exec "$d/leinlaunch" "$@"
+plain "leinlaunch does not run"

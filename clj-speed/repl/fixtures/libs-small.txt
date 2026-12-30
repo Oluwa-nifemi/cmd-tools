@@ -1,0 +1,12 @@
+clojure.tools.logging
+integrant.core
+cheshire.core
+ring.util.response
+medley.core
+potemkin
+potemkin.collections
+java-time.api
+java-time.amount
+java-time.sugar
+taoensso.carmine
+primitive-math

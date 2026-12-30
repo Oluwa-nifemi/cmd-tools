@@ -1,0 +1,4 @@
+out*/
+*.log
+classes/
+__pycache__/

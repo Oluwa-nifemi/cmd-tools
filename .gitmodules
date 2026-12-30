@@ -1,0 +1,8 @@
+[submodule "clj-speed/lsp/clojure-lsp"]
+	path = clj-speed/lsp/clojure-lsp
+	url = https://github.com/clojure-lsp/clojure-lsp.git
+	ignore = dirty
+[submodule "clj-speed/lsp/clj-kondo"]
+	path = clj-speed/lsp/clj-kondo
+	url = https://github.com/clj-kondo/clj-kondo.git
+	ignore = dirty

@@ -1,0 +1,187 @@
+#!/bin/bash
+# control: what "fastlein :word" does. bash 3.2, BSD or GNU tools.
+#   :status               on or off, versions, plans, images, what is being built, the last errors
+#   :off / :on            off: fastlein is plain lein until :on (FASTLEIN_OFF=1 does it for one call).
+#                         :on also forgets which starts failed: images that were set aside are tried again
+#   :prepare [REF]        run it in the project after a fetch: builds an image of the newest main branch commit (origin/HEAD, else
+#                         origin/main, origin/master, main, master; or REF), so that a worktree made from it starts from an image.
+#                         Returns at once if there is one. It works in a clone of its own below the cache, not in your repository.
+#   :uninstall [--keep-cache]   removes the programs, the command and the cache
+set -u
+unset CDPATH            # with it, cd can go elsewhere and prints the folder
+d=$(cd "$(dirname "$0")" && pwd)
+cache=${FASTLEIN_CACHE:-$HOME/.cache/fastlein}
+export LEINLAUNCH_CACHE=$cache/plans LEINLAUNCH_IMAGE_HOME=$cache/images LEINLAUNCH_IMAGE_TOOL=$d/img/bin/clj-image
+say() { echo "fastlein: $*"; }
+
+status() {
+  local f n=0 g why
+  if [ -e "$d/off" ]; then say "OFF (plain lein); fastlein :on turns it on"; else say "on"; fi
+  echo "programs: $d ($(cat "$d/version" 2>/dev/null))"
+  for f in leinlaunch img/bin/clj-image fastlein; do [ -x "$d/$f" ] || echo "  MISSING $f"; done
+  echo "command:  $(cat "$d/link" 2>/dev/null || echo "$d/fastlein")"
+  echo "cache:    $cache ($(du -sk "$cache" 2>/dev/null | awk '{printf "%.0f MB", $1/1024}'))"
+  for g in "$cache"/images/images/*/gen-*; do
+    [ -d "$g" ] || continue
+    n=$((n+1)); if [ -f "$g/meta" ]; then echo "  image ${g##*/}  $(du -sk "$g" | awk '{printf "%.0f MB", $1/1024}')  $(ls -ld "$g/meta" | awk '{print $6, $7, $8}')$([ -f "$g/app.aot" ] || echo "  without class cache, starts more slowly (the JDK crashed while writing it)")$([ ! -f "$g/failed" ] || echo "  SET ASIDE: a start from it died, the same files came up from source")"; else echo "  image ${g##*/}  building or left behind"; fi
+  done
+  [ $n -gt 0 ] || echo "  no image yet"
+  [ ! -f "$cache/images/now" ] || while read -r g n f; do ! kill -0 "$g" 2>/dev/null || echo "  being built now: $f"; done < "$cache/images/now"
+  for g in "$cache"/images/queue/*; do
+    [ -f "$g" ] && kill -0 "${g##*/}" 2>/dev/null && [ "${g##*/}" != "$(cut -d' ' -f2 "$cache/images/now" 2>/dev/null)" ] && echo "  waiting to be built: $(cut -d' ' -f2- "$g")"
+  done
+  echo "  disk limit for images: ${FASTLEIN_DISK_GB:-20} GB (FASTLEIN_DISK_GB); an image is built when the files were quiet for ${FASTLEIN_QUIET:-60} s and when a REPL stops"
+  for f in "$cache"/main/*.built; do
+    [ -f "$f" ] || continue
+    g=${f##*/}; if prepared "${g%.built}"; then echo "  main branch prepared: $(cat "$f")"; else echo "  main branch NOT prepared ($why): fastlein :prepare in the project"; fi
+  done
+  for f in "$cache"/images/build.log "$cache"/images/keeper.log "$cache"/images/upgrade.log "$cache"/main/*.log; do
+    [ -f "$f" ] && grep -a 'clj-image: .*\(fail\|die\|cannot\|damaged\)\|NOT COMPILED\|^fastlein:\|^leinlaunch:' "$f" 2>/dev/null | tail -3 | cut -c1-300 | sed "s|^|  log: |"
+  done
+  return 0
+}
+
+newest() {      # sets commit; $1 = a folder of the repository, then names to try first
+  local r in=$1; shift
+  for r in "$@" origin/HEAD origin/main origin/master main master; do
+    commit=$(git -C "$in" rev-parse -q --verify "$r^{commit}" 2>/dev/null) && return 0
+  done
+  return 1
+}
+
+# What this version's image tool consists of. Images of another one are of no use.
+tool_id() { (cd "$d/img" && find bin java patched clj build.sh -type f | LC_ALL=C sort | while IFS= read -r f; do echo "$f"; cat "$f"; done | cksum | tr ' ' -); }
+# prepared ID: sets why to nothing if the image noted for main/ID was made by this version and is still there. $2: the commit it has to be of
+prepared() {
+  local gen; gen=$(cat "$cache/images/pins/$1" 2>/dev/null); why=
+  if [ -n "${2:-}" ] && [ "$(cut -d' ' -f1 "$cache/main/$1.built" 2>/dev/null)" != "$2" ]; then why="of another commit"
+  elif [ "$(cat "$cache/main/$1.tool" 2>/dev/null)" != "$(tool_id)" ]; then why="made by another version"
+  elif [ ! -f "$gen/meta" ]; then why="its image is gone"
+  elif [ -f "$gen/failed" ]; then why="a start from its image died"
+  fi
+  [ -z "$why" ]
+}
+
+lock= building=
+leave() {       # the EXIT trap of prepare: no lock and no build stays behind
+  local g n f
+  if [ -n "$building" ] && [ -f "$cache/images/now" ]; then
+    read -r g n f < "$cache/images/now"
+    case $f in "$building"|"$building"/*) kill -TERM -- "-$g" 2>/dev/null ;; esac
+  fi
+  [ -z "$lock" ] || rm -rf "$lock"; lock=
+}
+
+prepare() {
+  local behind= common prefix commit
+  [ "${1:-}" != --behind ] || { behind=1; shift; }
+  common=$(git rev-parse --git-common-dir 2>/dev/null) || { say "not in a git repository"; return 1; }
+  common=$(cd "$common" && pwd -P); prefix=$(git rev-parse --show-prefix)
+  [ -f project.clj ] || { say "no project.clj here"; return 1; }
+  case $common in "$cache"/*) return 0 ;; esac       # the start of the clone itself
+  newest . "$@" || { say "no main branch found"; return 1; }
+  prepare_commit
+}
+
+prepare_commit() {      # uses behind, common, prefix, commit
+  local id dir t plan pid old why
+  id=$(printf '%s' "$common/$prefix" | cksum | tr ' ' -); mkdir -p "$cache/main" || return 1; dir=$cache/main/$id
+  if prepared "$id" "$commit"; then [ -n "$behind" ] || say "there is an image of $commit"; return 0; fi
+  [ -z "$behind" ] || { sleep "${FASTLEIN_PREPARE_WAIT:-60}"; exec >> "$dir.log" 2>&1; }      # not while the REPL starts
+  if ! mkdir "$dir.lock" 2>/dev/null; then
+    old=$(cat "$dir.lock/pid" 2>/dev/null)
+    if [ -n "$old" ] && ours "$old"; then say "already at work (process $old)"; return 0; fi
+    rm -rf "$dir.lock"; mkdir "$dir.lock" 2>/dev/null || return 0
+  fi
+  lock=$dir.lock; echo $$ > "$lock/pid"; trap leave EXIT; trap 'exit 130' INT TERM HUP
+  printf '%s\n' "$common" "$prefix" > "$dir.repo"
+  renice 19 $$ >/dev/null 2>&1
+  say "$(date): image of $commit"
+  # a clone that borrows the repository's objects: it shows up nowhere in your repository
+  if ! git -C "$dir" rev-parse -q --verify "$commit^{commit}" >/dev/null 2>&1; then
+    rm -rf "$dir"; git clone -q --shared --no-checkout "$common" "$dir" || { say "cannot clone"; return 1; }
+  fi
+  git -C "$dir" -c advice.detachedHead=false checkout -q -f --detach "$commit" && git -C "$dir" clean -qfdx || { say "cannot check out $commit"; return 1; }
+  cd "$dir/$prefix" && [ -f project.clj ] || { say "no project.clj in $commit"; return 1; }
+  if ! plan=$("$d/leinlaunch" plan repl :headless 2>"$dir.why"); then
+    # no worktree with the same dependencies has been started yet: let lein say how it starts this one
+    say "asking lein ($(tail -1 "$dir.why"))"
+    set -m; LEINLAUNCH_NO_BUILD=1 "$d/leinlaunch" repl :headless </dev/null >"$dir.lein.log" 2>&1 & pid=$!; set +m
+    t=0
+    until plan=$("$d/leinlaunch" plan repl :headless 2>/dev/null) || [ $t -ge 900 ] || ! kill -0 $pid 2>/dev/null; do sleep 3; t=$((t+3)); done
+    kill -TERM -- -$pid 2>/dev/null; sleep 1; kill -KILL -- -$pid 2>/dev/null
+    [ -n "$plan" ] || { say "lein gave no plan, see $dir.lein.log"; return 1; }
+  fi
+  # the same queue, and the same disk limit, as the builds behind the REPLs; the limit spares this image
+  building=$dir
+  if "$d/leinlaunch" __build "$plan" "$id" >"$dir.build.log" 2>&1; then
+    building=; echo "$commit $(date)" > "$dir.built"; tool_id > "$dir.tool"; say "image of $commit is ready"
+  else building=; say "the build failed, see $dir.build.log: $(tail -1 "$dir.build.log")"; return 1; fi
+  leave
+}
+
+# After an installation: removes images and compiled classes that belong to other versions and that no REPL uses, and prepares the
+# main branch of every project that is known from before, one after the other.
+upgrade() {
+  local f id common prefix commit behind= p why
+  exec >> "$cache/images/upgrade.log" 2>&1
+  say "$(date): $(cat "$d/version" 2>/dev/null)"
+  bash "$LEINLAUNCH_IMAGE_TOOL" clean "$cache/images"
+  for f in "$cache"/main/*.built; do
+    [ -f "$f" ] || continue
+    id=${f##*/}; id=${id%.built}; common= prefix=
+    if [ -f "$cache/main/$id.repo" ]; then { IFS= read -r common; IFS= read -r prefix; } < "$cache/main/$id.repo"
+    else      # prepared by an older version: its clone knows the repository, its name the folder in it
+      common=$(git -C "$cache/main/$id" config remote.origin.url)
+      while IFS= read -r p; do
+        p=${p%project.clj}; [ "$(printf '%s' "$common/$p" | cksum | tr ' ' -)" != "$id" ] || { prefix=$p; break; }
+      done <<EOF
+$(git -C "$cache/main/$id" ls-files -- project.clj '*/project.clj' 2>/dev/null)
+EOF
+    fi
+    [ -d "$common" ] || { say "the repository of $id is gone"; continue; }
+    newest "$common" || continue
+    ( prepare_commit )
+  done
+}
+
+ours() { case $(ps -o args= -p "$1" 2>/dev/null) in *leinlaunch*|*clj-image*|*:prepare*|*:upgrade*) return 0 ;; esac; return 1; }
+stop_work() {      # the small processes behind the REPLs and a build that runs; not the REPLs
+  local p n f g= i=0
+  [ ! -f "$cache/images/now" ] || read -r g n f < "$cache/images/now"
+  for f in "$cache"/images/keepers/* "$cache"/main/*.lock/pid; do
+    [ -f "$f" ] || continue
+    p=$(cat "$f"); [ -n "$p" ] && ours "$p" && kill -TERM "$p" 2>/dev/null
+  done
+  p=$(cat "$cache/plans/.javac.lock" 2>/dev/null); [ -n "$p" ] && ours "$p" && kill -KILL -- "-$p" 2>/dev/null
+  if [ -n "$g" ] && ours "$g"; then
+    kill -TERM -- "-$g" 2>/dev/null
+    while kill -0 -- "-$g" 2>/dev/null && [ $i -lt 100 ]; do sleep 0.1; i=$((i+1)); done
+    kill -KILL -- "-$g" 2>/dev/null
+  fi
+  return 0
+}
+
+uninstall() {
+  local link; link=$(cat "$d/link" 2>/dev/null)
+  if [ -n "$link" ] && [ -L "$link" ] && [ "$(readlink "$link")" = "$d/fastlein" ]; then rm -f "$link"; echo "removed $link"; fi
+  stop_work
+  if [ "${1:-}" = --keep-cache ]; then echo "kept $cache"
+  elif [ -d "$cache/plans" ] || [ -d "$cache/images" ] || [ -d "$cache/main" ]; then
+    rm -rf "$cache/plans" "$cache/images" "$cache/main" 2>/dev/null || { sleep 1; rm -rf "$cache/plans" "$cache/images" "$cache/main"; }; rmdir "$cache" 2>/dev/null; echo "removed the cache in $cache"
+  fi
+  [ -f "$d/version" ] && [ -x "$d/fastlein" ] || { say "$d does not look like an installation; nothing more removed"; return 1; }
+  cd / && rm -rf "$d/img" && rm -f "$d"/{leinlaunch,leinlaunch.src,fastlein,version,link,off} "$d/control"; rmdir "$d" 2>/dev/null
+  echo "uninstalled. lein was never changed. REPLs that run go on running."
+}
+
+w=${1:-:status}; [ $# = 0 ] || shift
+case $w in
+  :status) status ;;
+  :off) : > "$d/off" && say "off: plain lein from now on" ;;
+  :on) rm -f "$d/off" "$cache"/images/images/*/gen-*/failed; rm -rf "$cache/images/starts" "$cache/images/failed"; say "on" ;;
+  :prepare) prepare "$@" ;;
+  :upgrade) mkdir -p "$cache/images" && upgrade ;;      # install.sh calls it
+  :uninstall) uninstall "$@" ;;
+  *) echo "usage: fastlein :status|:on|:off|:prepare [REF]|:uninstall [--keep-cache]" >&2; exit 2 ;;
+esac

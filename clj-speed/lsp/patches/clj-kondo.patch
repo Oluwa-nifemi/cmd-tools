@@ -1,0 +1,2783 @@
+diff --git a/parser/clj_kondo/impl/rewrite_clj/fast.clj b/parser/clj_kondo/impl/rewrite_clj/fast.clj
+new file mode 100644
+index 0000000000000000000000000000000000000000..479180082b82b623249deba7765e4214974a8d6e
+--- /dev/null
++++ b/parser/clj_kondo/impl/rewrite_clj/fast.clj
+@@ -0,0 +1,361 @@
++(ns ^{:no-doc true} clj-kondo.impl.rewrite-clj.fast
++  "Index based parser over a string, producing the same nodes as
++  `parser.core` for well formed input. It does not report errors: on anything
++  unusual it throws, and the caller parses again with the original parser, which
++  reports the findings."
++  (:require
++   [clj-kondo.impl.rewrite-clj.node :as node]
++   [clj-kondo.impl.rewrite-clj.parser.core :as core]
++   [clj-kondo.impl.rewrite-clj.reader :as reader]
++   [clojure.string :as str]))
++
++(set! *warn-on-reflection* true)
++
++(defprotocol ICursor
++  (peek-c [_] "Current char as int, -1 at end of input.")
++  (skip [_] "Consume the current char.")
++  (back [_] "Unconsume the previous char, which must not be a newline.")
++  (pos [_])
++  (row [_])
++  (col [_]))
++
++(deftype Cursor [^String s
++                 ^long n
++                 ^:unsynchronized-mutable ^long i
++                 ^:unsynchronized-mutable ^long line
++                 ^:unsynchronized-mutable ^long line-start]
++  ICursor
++  (peek-c [_]
++    (if (< i n)
++      (unchecked-long (int (.charAt s i)))
++      -1))
++  (skip [_]
++    (when (< i n)
++      (if (== 10 (int (.charAt s i)))
++        (do (set! line (unchecked-inc line))
++            (set! i (unchecked-inc i))
++            (set! line-start i))
++        (set! i (unchecked-inc i)))))
++  (back [_]
++    (set! i (unchecked-dec i)))
++  (pos [_] i)
++  (row [_] line)
++  (col [_] (unchecked-inc (- i line-start))))
++
++(defn- bail []
++  (throw (ex-info "fast parser: unsupported input" {})))
++
++(defn- whitespace? [^long c]
++  (or (== c 32) (== c 10) (== c 44)
++      (and (not (== c -1)) (Character/isWhitespace (int c)))))
++
++(defn- boundary?
++  "Token boundary: one of \":;'@^`~()[]{}\\ or end of input."
++  [^long c]
++  (case c
++    (-1 34 58 59 39 64 94 96 126 40 41 91 93 123 125 92) true
++    false))
++
++(defn- keyword-terminator?
++  "The macro terminating chars of tools.reader edn."
++  [^long c]
++  (case c
++    (-1 34 59 94 40 41 91 93 123 125 92) true
++    false))
++
++(defn- read-to-boundary
++  "Advances to the next boundary or whitespace. With `extra?`, quotes and colons
++  are part of the token."
++  [^Cursor r extra?]
++  (loop []
++    (let [c (long (peek-c r))]
++      (when-not (or (whitespace? c)
++                    (and (boundary? c)
++                         (not (and extra? (or (== c 39) (== c 58))))))
++        (skip r)
++        (recur)))))
++
++(defn- number-literal? [^String s]
++  (let [c1 (.charAt s 0)]
++    (or (Character/isDigit c1)
++        (and (> (.length s) 1)
++             (or (identical? \+ c1) (identical? \- c1))
++             (Character/isDigit (.charAt s 1))))))
++
++(defn- parse-token [^String s ^Cursor r]
++  (let [start (long (pos r))
++        c (long (peek-c r))]
++    (skip r)
++    (if (== c 92) ;; character literal
++      (let [c2 (long (peek-c r))]
++        (when (== c2 -1) (bail))
++        (skip r)
++        (when-not (== c2 92)
++          (read-to-boundary r false)))
++      (read-to-boundary r false))
++    (let [token (.substring s start (long (pos r)))
++          v (if (or (== c 92) (== c 35) (number-literal? token))
++              (reader/string->edn token)
++              (reader/read-symbol token))]
++      (if (symbol? v)
++        (let [end (long (pos r))]
++          (read-to-boundary r true)
++          (if (== end (long (pos r)))
++            (node/token-node v token)
++            (let [token (.substring s start (long (pos r)))]
++              (node/token-node (reader/read-symbol token) token))))
++        (node/token-node v token)))))
++
++(defn- read-keyword [^String s ^Cursor r]
++  (let [c (long (peek-c r))]
++    ;; end of input, whitespace, or a char that may not start a token
++    (when (or (== c -1) (whitespace? c) (== c 64) (== c 96) (== c 126)) (bail))
++    (let [start (long (pos r))]
++      (loop []
++        (let [c (long (peek-c r))]
++          (when-not (or (whitespace? c) (keyword-terminator? c))
++            ;; not constituent: at sign, backquote, tilde
++            (when (or (== c 64) (== c 96) (== c 126)) (bail))
++            (skip r)
++            (recur))))
++      (let [token (.substring s start (long (pos r)))
++            n (.length token)]
++        (when (or (zero? n)
++                  (.endsWith token ":")
++                  (== 58 (int (.charAt token 0))))
++          (bail))
++        (let [slash (.indexOf token "/")]
++          (cond
++            (pos? slash)
++            (let [ns (.substring token 0 slash)
++                  nm (.substring token (inc slash))]
++              (when (or (= "" nm)
++                        (.endsWith ns ":")
++                        (not (or (= "/" nm) (== -1 (.indexOf nm "/")))))
++                (bail))
++              (keyword ns nm))
++
++            (or (= "/" token) (== -1 slash))
++            (keyword nil token)
++
++            :else (bail)))))))
++
++(defn- read-string-lines
++  "Reads a string starting at the opening quote. Returns a vector of lines."
++  [^String s ^Cursor r]
++  (skip r)
++  (loop [escape? false
++         lines []
++         start (long (pos r))]
++    (let [c (long (peek-c r))]
++      (cond
++        (== c -1) (bail)
++        (and (== c 34) (not escape?))
++        (let [lines (conj lines (.substring s start (long (pos r))))]
++          (skip r)
++          lines)
++        (== c 10)
++        (let [lines (conj lines (.substring s start (long (pos r))))]
++          (skip r)
++          (recur escape? lines (long (pos r))))
++        :else
++        (do (skip r)
++            (recur (and (not escape?) (== c 92)) lines start))))))
++
++(defn- skip-line [^Cursor r]
++  (loop []
++    (let [c (long (peek-c r))]
++      (when-not (== c -1)
++        (skip r)
++        (when-not (== c 10)
++          (recur))))))
++
++(declare parse-next parse-sharp)
++
++(defn- parse-delim
++  "Reads nodes after the opening delimiter at the cursor, up to and including
++  `close`."
++  [^String s ^Cursor r ^long close]
++  (skip r)
++  (loop [acc (transient [])]
++    (if-let [x (parse-next s r close)]
++      (recur (conj! acc x))
++      (persistent! acc))))
++
++(defn- read-n
++  "Reads nodes until `n` of them are not printable only."
++  [^String s ^Cursor r ^long close ^long n]
++  (loop [c 0
++         vs []]
++    (if (< c n)
++      (if-let [v (parse-next s r close)]
++        (recur (if (node/printable-only? v) c (inc c))
++               (conj vs v))
++        (bail))
++      vs)))
++
++(defn- parse-meta [^String s ^Cursor r ^long close]
++  (skip r)
++  (let [meta-node (parse-next s r close)
++        value-node (parse-next s r close)]
++    (when-not (and meta-node value-node) (bail))
++    (update value-node :meta core/lconj meta-node)))
++
++(defn- parse-namespaced-map [^String s ^Cursor r ^long close]
++  (skip r)
++  (let [start (long (pos r))
++        _ (while (== 58 (long (peek-c r))) (skip r))
++        aliased? (= ":" (.substring s start (long (pos r))))
++        start (long (pos r))
++        _ (loop []
++            (let [c (long (peek-c r))]
++              (when (== c -1) (bail))
++              (when-not (== c 123)
++                (skip r)
++                (recur))))
++        nm (str/trim (.substring s start (long (pos r))))
++        k (if (= "" nm)
++            :__current-ns__
++            (keyword nm))
++        map-ns (node/keyword-node k aliased?)
++        the-map (parse-next s r close)]
++    (node/namespaced-map-node map-ns (:namespaced? map-ns) [the-map])))
++
++(defn- ignore-hint
++  "After `#_`: reads the discarded form and returns the next one, or nil."
++  [^String s ^Cursor r ^long close]
++  (skip r)
++  (let [[node] (read-n s r close 1)
++        im (core/ignore-meta [node])]
++    (cond
++      im (let [nxt (parse-next s r close)]
++           (when-not nxt (bail))
++           (vary-meta nxt into im))
++
++      (and node
++           (= :reader-macro (node/tag node))
++           (str/starts-with? (-> node :children first :string-value) "?"))
++      (let [features reader/*reader-features*
++            children (when features
++                       (->> node :children last :children
++                            (take-nth 2)
++                            (keep :k)
++                            (into #{})))]
++        (if (or (not features)
++                (every? children features)
++                (contains? children :default))
++          (parse-next s r close)
++          (vary-meta node assoc :clj-kondo/uneval (set (remove children features)))))
++
++      :else (parse-next s r close))))
++
++(defn- parse-sharp
++  "Returns a node, ::skip for input without a node, or nil at the closing
++  delimiter."
++  [^String s ^Cursor r ^long close]
++  (skip r)
++  (let [c (long (peek-c r))]
++    (case c
++      -1 (bail)
++      35 (do (back r) (parse-token s r))
++      33 (do (skip-line r) ::skip)
++      123 (node/set-node (parse-delim s r 125))
++      40 (node/fn-node (parse-delim s r 41))
++      34 (node/regex-node (str/join "\n" (read-string-lines s r)))
++      94 (parse-meta s r close)
++      39 (do (skip r) (node/var-node (read-n s r close 1)))
++      61 (do (skip r) (node/eval-node (read-n s r close 1)))
++      95 (ignore-hint s r close)
++      58 (parse-namespaced-map s r close)
++      63 (do
++           (skip r)
++           (let [c (long (peek-c r))
++                 head (case c
++                        40 (node/token-node (symbol "?"))
++                        64 (do (skip r) (node/token-node (symbol "?@")))
++                        (do (back r)
++                            (first (read-n s r close 1))))]
++             (node/reader-macro-node (cons head (read-n s r close 1)))))
++      (node/reader-macro-node (read-n s r close 2)))))
++
++(defn- parse-at
++  "Parses the node starting at the cursor, which is at a non whitespace char."
++  [^String s ^Cursor r ^long close ^long c]
++  (case c
++    94 (parse-meta s r close)
++    35 (parse-sharp s r close)
++    40 (node/list-node (parse-delim s r 41))
++    91 (node/vector-node (parse-delim s r 93))
++    123 (node/map-node (parse-delim s r 125))
++    (125 93 41) (bail)
++    126 (do (skip r)
++            (if (== 64 (long (peek-c r)))
++              (do (skip r)
++                  (node/unquote-splicing-node (read-n s r close 1)))
++              (node/unquote-node (read-n s r close 1))))
++    39 (do (skip r) (node/quote-node (read-n s r close 1)))
++    96 (do (skip r) (node/syntax-quote-node (read-n s r close 1)))
++    59 (do (skip-line r) ::skip)
++    64 (do (skip r) (node/deref-node (read-n s r close 1)))
++    34 (node/string-node (read-string-lines s r))
++    58 (do (skip r)
++           (let [c (long (peek-c r))]
++             (cond
++               (== c -1) (bail)
++               (== c 58) (do (skip r)
++                             (node/keyword-node (read-keyword s r) true))
++               :else (node/keyword-node (read-keyword s r)))))
++    (parse-token s r)))
++
++(def ^:private ^"[Ljava.lang.Object;" boxes
++  (object-array (bit-shift-left 1 14)))
++
++(defn- box
++  "n as an Integer, one instance per value for the common ones: positions make up
++  a large part of the memory parse trees take, and the JVM only caches up to 127."
++  [^long n]
++  (if (< n (alength boxes))
++    (or (aget boxes n)
++        (let [i (Integer/valueOf (unchecked-int n))]
++          (aset boxes n i)
++          i))
++    (Integer/valueOf (unchecked-int n))))
++
++(defn- parse-next
++  "Returns the next node with its position, or nil after consuming `close`, or at
++  the end of input when `close` is -1."
++  [^String s ^Cursor r ^long close]
++  (loop []
++    (let [c (long (peek-c r))]
++      (cond
++        (== c -1) (when-not (== close -1) (bail))
++        (whitespace? c) (do (skip r) (recur))
++        (== c close) (do (skip r) nil)
++        :else
++        (let [start-row (long (row r))
++              start-col (long (col r))
++              node (parse-at s r close c)]
++          (cond
++            (nil? node) nil
++            (identical? ::skip node) (recur)
++            :else (with-meta node
++                    (conj {:row (box start-row)
++                           :col (box start-col)
++                           :end-row (box (row r))
++                           :end-col (box (col r))}
++                          (meta node)))))))))
++
++(defn parse-string-all
++  "Parses all forms of `s`, throwing on input needing error reporting."
++  [^String s]
++  (let [s (if (neg? (.indexOf s (int \return)))
++            s
++            (str/replace s #"\r[\n\f]?" "\n"))
++        r (Cursor. s (.length s) 0 1 0)
++        nodes (loop [acc (transient [])]
++                (if-let [x (parse-next s r -1)]
++                  (recur (conj! acc x))
++                  (persistent! acc)))]
++    (with-meta
++      (node/forms-node (or (seq nodes) ()))
++      (meta (first nodes)))))
+diff --git a/parser/clj_kondo/impl/rewrite_clj/parser.clj b/parser/clj_kondo/impl/rewrite_clj/parser.clj
+index 3d2a9be58d117acf2a8349422dfd887fb1422526..6e8934ae350236905be4ac998cf433dd8f880a7f 100644
+--- a/parser/clj_kondo/impl/rewrite_clj/parser.clj
++++ b/parser/clj_kondo/impl/rewrite_clj/parser.clj
+@@ -1,5 +1,6 @@
+ (ns ^{:no-doc true} clj-kondo.impl.rewrite-clj.parser
+-  (:require [clj-kondo.impl.rewrite-clj.node :as node]
++  (:require [clj-kondo.impl.rewrite-clj.fast :as fast]
++            [clj-kondo.impl.rewrite-clj.node :as node]
+             [clj-kondo.impl.rewrite-clj.parser.core :as p]
+             [clj-kondo.impl.rewrite-clj.reader :as reader]))
+ 
+@@ -30,7 +31,10 @@
+ (defn parse-string-all
+   "Parse all forms in the given string."
+   [s]
+-  (parse-all (reader/string-reader s)))
++  (try (fast/parse-string-all s)
++       (catch Exception _
++         ;; parse again to report syntax errors
++         (parse-all (reader/string-reader s)))))
+ 
+ (defn parse-file
+   "Parse first form from the given file."
+diff --git a/src/clj_kondo/core.clj b/src/clj_kondo/core.clj
+index 966d78dde68bcb640bc69baafdd739eb468e7732..160fb4a0ff620f8a46f4465341d14c5778fa4113 100644
+--- a/src/clj_kondo/core.clj
++++ b/src/clj_kondo/core.clj
+@@ -10,6 +10,7 @@
+    [clj-kondo.impl.findings :as findings]
+    [clj-kondo.impl.linters :as l]
+    [clj-kondo.impl.overrides :refer [overrides]]
++   [clj-kondo.impl.shard :as shard]
+    [clj-kondo.impl.sarif :as sarif]
+    [clj-kondo.impl.utils :as utils]
+    [clojure.java.io :as io]))
+@@ -98,6 +99,10 @@
+ 
+   - `:repro`: optional. Boolean indicating that the home dir config should be ignored.
+ 
++  - `:jar-entry-filter`: optional. A function of the canonical path of a jar
++  and an entry name, only the entries it returns truthy for are analyzed.
++  Exported configs are copied regardless.
++
+   - `:debug`: optional. Print debug info.
+ 
+   Returns a map with `:findings`, a seqable of finding maps, a
+@@ -120,7 +125,14 @@
+            file-analyzed-fn
+            skip-lint
+            repro
+-           debug]
++           debug
++           resolved-config
++           sink
++           jar-entry-filter
++           on-analysis
++           on-hidden-use
++           hooks-hidden-namespaces
++           cache-read-only]
+     :or {cache true}
+     :as args}]
+   (let [copy-configs (if (and dependencies copy-configs (not skip-lint))
+@@ -128,7 +140,11 @@
+                        (do (run! (assoc args :skip-lint true))
+                            false)
+                        copy-configs)]
+-    (binding [hooks/*debug* debug]
++    (binding [hooks/*debug* debug
++              ;; a single file from stdin is typically linted over and over by
++              ;; an editor, so keep what it reads from disk in memory
++              cache/*in-memory* (= ["-"] (seq lint))
++              cache/*read-only* (boolean cache-read-only)]
+       (let [start-time (System/currentTimeMillis)
+             cfg-dir
+             (cond config-dir (io/file config-dir)
+@@ -136,13 +152,14 @@
+                   :else
+                   (core-impl/config-dir (io/file (System/getProperty "user.dir"))))
+             ;; for backward compatibility non-sequential config should be wrapped into collection
+-            config (core-impl/resolve-config cfg-dir (if (sequential? config) config [config]) repro debug)
++            config (or resolved-config
++                       (core-impl/resolve-config-in-memory cfg-dir (if (sequential? config) config [config]) repro debug))
+             use-import-dir (:use-import-dir config)
+             classpath (:classpath config)
+             config (dissoc config :classpath)
+-            cache-dir (when cache (core-impl/resolve-cache-dir cfg-dir cache cache-dir))
++            resolved-cache-dir (when cache (core-impl/resolve-cache-dir cfg-dir cache cache-dir))
++           cache-dir (when-not sink resolved-cache-dir)
+             files (atom 0)
+-            findings (atom [])
+             analysis-cfg (get config :analysis (get-in config [:output :analysis]))
+             analyze-var-usages? (get analysis-cfg :var-usages true)
+             analyze-var-defs-shallowly? (get-in analysis-cfg [:var-definitions :shallow])
+@@ -159,8 +176,8 @@
+             analyze-meta? (or analysis-var-meta analysis-ns-meta)
+             analyze-symbols? (some-> analysis-cfg :symbols)
+             analyze-callstack-in-defs? (some-> analysis-cfg :var-definitions :callstack)
+-            analysis (when analysis-cfg
+-                       (atom (cond-> {:namespace-definitions []
++            analysis-init (when analysis-cfg
++                       (cond-> {:namespace-definitions []
+                                       :namespace-usages []
+                                       :var-definitions []}
+                                analyze-var-usages? (assoc :var-usages [])
+@@ -172,11 +189,22 @@
+                                analyze-java-class-usages? (assoc :java-class-usages [])
+                                analyze-java-member-defs? (assoc :java-member-definitions [])
+                                analyze-instance-invocations? (assoc :instance-invocations [])
+-                               analyze-symbols? (assoc :symbols []))))
+-            java-class-usages (atom [])
+-            used-nss (atom {:clj #{}
+-                            :cljs #{}
+-                            :cljc #{}})
++                               analyze-symbols? (assoc :symbols [])))
++            ;; what analyzing files results in, see clj-kondo.impl.shard
++            {:keys [findings analysis java-class-usages] :as shard-atoms}
++            (shard/shard-atoms
++             (cond-> {:findings []
++                      :namespaces {}
++                      :used-namespaces {:clj #{}
++                                        :cljs #{}
++                                        :cljc #{}}
++                      :ignores {}
++                      :deferred-core-redefs []
++                      :calls-without-analyzer #{}
++                      :java-class-usages []}
++               analysis-init (assoc :analysis analysis-init)
++               (not (or dependencies skip-lint)) (assoc :deferred-conditions []
++                                                        :kw-lookups [])))
+ 
+             ctx {:config-hash
+                  ;; in delay to save time when linting only non-jar files
+@@ -190,17 +218,17 @@
+                  :global-config config
+                  :sources (atom [])
+                  :files files
+-                 :findings findings
+-                 :deferred-conditions (when-not (or dependencies skip-lint) (atom []))
+-                 :deferred-core-redefs (atom [])
+-                 :kw-lookups (when-not (or dependencies skip-lint) (atom []))
+-                 :namespaces (atom {})
+-                 :calls-without-analyzer (atom #{})
+-                 :analysis analysis
++                 :shard-atoms shard-atoms
+                  :cache-dir cache-dir
+-                 :used-namespaces used-nss
++                 ;; with a sink nothing is read for linting, but hooks still
++                 ;; see the cache, as they would without one
++                 :hooks-cache-dir (when sink resolved-cache-dir)
++                 :sink sink
++                 :jar-entry-filter jar-entry-filter
++                 :on-analysis on-analysis
++                 :on-hidden-use on-hidden-use
++                 :hooks-hidden-namespaces hooks-hidden-namespaces
+                  :file-analyzed-fn file-analyzed-fn
+-                 :ignores (atom {})
+                  :muted-config (atom nil)
+                  :id-gen (when analyze-locals? (atom 0))
+                  :analyze-var-usages? analyze-var-usages?
+@@ -219,7 +247,6 @@
+                  :analysis-context analysis-context
+                  :analyze-symbols? analyze-symbols?
+                  :analyze-callstack-in-defs? analyze-callstack-in-defs?
+-                 :java-class-usages java-class-usages
+                  ;; set of files which should not be flushed into cache
+                  ;; most notably hook configs, as they can conflict with original sources
+                  ;; NOTE: we don't allow this to be changed in namespace local
+@@ -234,41 +261,39 @@
+                  (let [re-pattern-memo (utils/memoize' re-pattern)]
+                    (utils/memoize' (fn [pattern-str file-str]
+                                      (re-find (re-pattern-memo pattern-str) file-str))))}
++            ctx (merge ctx shard-atoms)
+             lang (or lang :clj)
+             ;; primary file analysis and initial lint
+-            _ (core-impl/process-files (if parallel
+-                                         (assoc ctx :parallel parallel)
+-                                         ctx) lint lang filename use-import-dir)
++            ctx (cond-> ctx parallel (assoc :parallel parallel))
++            _ (core-impl/process-files ctx lint lang filename use-import-dir)
+             ;;_ (prn (some-> analysis deref :java-class-usages))
+             ;; _ (prn :used-nss @used-nss)
+-            _ (when analyze-java-class-usages?
++            _ (when (and analyze-java-class-usages? (not on-analysis))
+                 (swap! analysis assoc :java-class-usages
+-                       (into [] (comp (remove #(false? (-> % :config :analysis)))
+-                                      (map #(dissoc % :config)))
+-                             @java-class-usages)))
++                       (core-impl/java-class-usages->analysis @java-class-usages)))
+             idacs (when (or dependencies (not skip-lint) analysis)
+                     (-> (core-impl/index-defs-and-calls ctx)
+                         (overrides)
+-                        (cache/sync-cache cfg-dir cache-dir)))
++                        (cache/sync-cache cfg-dir cache-dir sink parallel)))
+             _ (when-not dependencies
+                 (if skip-lint
+                   (when analysis
+                     ;; Still need to call l/lint-var-usages, to have analysis/reg-usage! called.
+                     ;; Would be more consistent to invert relationship, calling linter from analysis.
+-                    (l/lint-var-usage ctx idacs))
++                    (core-impl/lint-namespaces! ctx #(l/lint-var-usage % idacs)))
+                   (do
+-                    (l/lint-var-usage ctx idacs)
++                    (core-impl/lint-namespaces! ctx #(l/lint-var-usage % idacs))
+                     (l/lint-deferred-conditions! ctx idacs)
+                     (l/lint-deferred-core-redefs! ctx idacs)
+                     (l/lint-unknown-map-keys! ctx idacs)
+-                    (l/lint-unused-namespaces! ctx idacs)
+-                    (l/lint-unused-private-vars! ctx)
+-                    (l/lint-bindings! ctx)
++                    (core-impl/lint-namespaces! ctx #(l/lint-unused-namespaces! % idacs))
++                    (core-impl/lint-namespaces! ctx l/lint-unused-private-vars!)
++                    (core-impl/lint-namespaces! ctx l/lint-bindings!)
+                     (l/lint-unresolved-symbols! ctx)
+                     (l/lint-unresolved-vars! ctx)
+                     (l/lint-unused-imports! ctx)
+                     (l/lint-unresolved-namespaces! ctx)
+-                    (l/lint-discouraged-namespaces! ctx)
++                    (core-impl/lint-namespaces! ctx l/lint-discouraged-namespaces!)
+                     (l/lint-unused-excluded-vars! ctx)
+                     (l/lint-class-usage ctx idacs)
+                     (l/lint-protocol-impls! ctx idacs)
+diff --git a/src/clj_kondo/hooks_api.clj b/src/clj_kondo/hooks_api.clj
+index 589e473cf4abb041953ee8dd5c0e0521da277f26..acedab0e3587ecd6c8f66657b67237f1a9950f27 100644
+--- a/src/clj_kondo/hooks_api.clj
++++ b/src/clj_kondo/hooks_api.clj
+@@ -116,6 +116,10 @@
+                             (select-keys % selected-keys)
+                             %)))))
+ 
++(defn- hooks-cache-dir []
++  (or (:cache-dir utils/*ctx*)
++      (:hooks-cache-dir utils/*ctx*)))
++
+ (defn- ns-analysis*
+   "Adapt from-cache-1 to provide a uniform return format.
+   Unifies the format of cached information provided for each source
+@@ -123,11 +127,11 @@
+   [lang ns-sym]
+   (if (= :cljc lang)
+     (->> (dissoc
+-          (cache/from-cache-1 (:cache-dir utils/*ctx*) :cljc ns-sym)
++          (cache/from-cache-1 (hooks-cache-dir) :cljc ns-sym)
+           :filename
+           :source)
+          (utils/map-vals var-definitions))
+-    (some->> (cache/from-cache-1 (:cache-dir utils/*ctx*) lang ns-sym)
++    (some->> (cache/from-cache-1 (hooks-cache-dir) lang ns-sym)
+              var-definitions
+              (hash-map lang))))
+ 
+@@ -138,12 +142,16 @@
+   subset of the values provide by the top level :analysis option."
+   ([ns-sym] (ns-analysis ns-sym {}))
+   ([ns-sym {:keys [lang]}]
+-   (if lang
+-     (ns-analysis* lang ns-sym)
+-     (reduce
+-      merge
+-      {}
+-      (map #(ns-analysis* % ns-sym) [:cljc :clj :cljs])))))
++   (when-let [on-hidden-use (:on-hidden-use utils/*ctx*)]
++     (on-hidden-use (:filename utils/*ctx*) ns-sym nil))
++   (if (contains? (:hooks-hidden-namespaces utils/*ctx*) ns-sym)
++     (when-not lang {})
++     (if lang
++       (ns-analysis* lang ns-sym)
++       (reduce
++        merge
++        {}
++        (map #(ns-analysis* % ns-sym) [:cljc :clj :cljs]))))))
+ 
+ (defn resolve [{:keys [name call locals]}]
+   (let [ctx utils/*ctx*
+diff --git a/src/clj_kondo/impl/analysis.clj b/src/clj_kondo/impl/analysis.clj
+index fb0971207103698d36c033aff909cad7e9cb0053..af564bbca3774fd084ce81033aec72a43e735d70 100644
+--- a/src/clj_kondo/impl/analysis.clj
++++ b/src/clj_kondo/impl/analysis.clj
+@@ -16,6 +16,21 @@
+   (cond-> tm
+     (some? v) (assoc! k v)))
+ 
++(defmacro ^:private select-keys!
++  "Like (select-keys m ks) for a literal vector of keys, adding to the transient
++  map tm."
++  [tm m ks]
++  (let [msym (gensym "m")
++        t (gensym "t")]
++    `(let [~msym ~m
++           ~t ~tm
++           ~@(mapcat (fn [k]
++                       [t `(if-let [e# (find ~msym ~k)]
++                             (assoc! ~t ~k (val e#))
++                             ~t)])
++                     ks)]
++       ~t)))
++
+ (defn reg-usage! [ctx call to-ns base-lang called-fn]
+   (when-let [analysis (:analysis ctx)]
+     (let [to-ns (export-ns-sym to-ns)
+@@ -74,7 +89,7 @@
+           to-ns (:to extra-meta)
+           extra-meta
+           (cond-> extra-meta to-ns (assoc :to (export-ns-sym to-ns)))]
+-      (swap! analysis update :symbols conj
++      (swap! analysis utils/conj-to :symbols
+              (assoc-some
+               (merge
+                {:filename filename
+@@ -94,7 +109,7 @@
+                                     :defined-by ;; always the original
+                                     :defined-by->lint-as ;; :lint-as defined-by or original
+                                     :protocol-ns :protocol-name
+-                                    :imported-ns
++                                    :imported-ns :imported-var
+                                     :name-row :name-col :name-end-col :name-end-row
+                                     :arglist-strs :end-row :end-col])
+           overrides (when (utils/one-of ns [clojure.core cljs.core])
+@@ -108,7 +123,7 @@
+                                                :cljs `[:cljs :defs cljs.core ~nom]
+                                                :cljc `[:cljc :defs cljs.core ~lang ~nom])))
+           attrs (merge attrs attr-overrides)]
+-      (swap! analysis update :var-definitions conj
++      (swap! analysis utils/conj-to :var-definitions
+              (assoc-some
+               (cond-> (merge {:filename filename
+                               :row row
+@@ -126,7 +141,7 @@
+ (defn reg-namespace! [{:keys [analysis-ns-meta analysis base-lang lang] :as _ctx}
+                       filename row col ns-name in-ns? metadata]
+   (when analysis
+-    (swap! analysis update :namespace-definitions conj
++    (swap! analysis utils/conj-to :namespace-definitions
+            (assoc-some
+             (cond-> (merge {:filename filename
+                             :row row
+@@ -144,7 +159,7 @@
+                             filename row col from-ns to-ns alias metadata]
+   (when analysis
+     (let [to-ns (export-ns-sym to-ns)]
+-      (swap! analysis update :namespace-usages conj
++      (swap! analysis utils/conj-to :namespace-usages
+              (assoc-some
+               (merge {:filename filename
+                       :row row
+@@ -158,36 +173,44 @@
+ (defn reg-local! [{:keys [analysis] :as ctx} filename binding]
+   (when (and analysis
+              (not (:clj-kondo.impl/generated binding)))
+-    (swap! analysis update :locals conj
+-           (assoc-some (select-keys binding [:name :str :id :row :col :end-row :end-col :scope-end-col :scope-end-row :derived-location])
+-                       :filename filename
+-                       :lang (when (= :cljc (:base-lang ctx)) (:lang ctx))))))
++    (let [result (-> (transient {})
++                     (select-keys! binding [:name :str :id :row :col :end-row :end-col
++                                            :scope-end-col :scope-end-row :derived-location])
++                     (assoc-some! :filename filename)
++                     (assoc-some! :lang (when (= :cljc (:base-lang ctx)) (:lang ctx)))
++                     (persistent!))]
++      (swap! analysis utils/conj-to :locals result))))
+ 
+ (defn reg-local-usage! [{:keys [analysis] :as ctx} filename binding usage]
+   (when (and analysis
+              (not (:clj-kondo.impl/generated binding)))
+-    (swap! analysis update :local-usages conj
+-           (assoc-some (select-keys usage [:id :row :col :end-row :end-col :name-row :name-col :name-end-row :name-end-col :derived-location])
+-                       :name (:name binding)
+-                       :filename filename
+-                       :lang (when (= :cljc (:base-lang ctx)) (:lang ctx))
+-                       :id (:id binding)))))
++    (let [result (-> (transient {})
++                     (select-keys! usage [:id :row :col :end-row :end-col :name-row :name-col
++                                          :name-end-row :name-end-col :derived-location])
++                     (assoc-some! :name (:name binding))
++                     (assoc-some! :filename filename)
++                     (assoc-some! :lang (when (= :cljc (:base-lang ctx)) (:lang ctx)))
++                     (assoc-some! :id (:id binding))
++                     (persistent!))]
++      (swap! analysis utils/conj-to :local-usages result))))
+ 
+ (defn reg-keyword-usage! [ctx filename usage]
+   (when (:analyze-keywords? ctx)
+     (when-let [analysis (:analysis ctx)]
+-      (swap! analysis update :keywords conj
+-             (assoc-some (select-keys usage [:row :col :end-row :end-col :alias :ns
+-                                             :keys-destructuring
+-                                             :keys-destructuring-ns-modifier
+-                                             :reg :auto-resolved :namespace-from-prefix
+-                                             :derived-location])
+-                         :name (name (:name usage))
+-                         :filename filename
+-                         :lang (when (= :cljc (:base-lang ctx)) (:lang ctx))
+-                         :from-var (:in-def ctx)
+-                         :from (get-in ctx [:ns :name])
+-                         :context (select-context (:analysis-context ctx) (:context usage)))))))
++      (let [result (-> (transient {})
++                       (select-keys! usage [:row :col :end-row :end-col :alias :ns
++                                            :keys-destructuring
++                                            :keys-destructuring-ns-modifier
++                                            :reg :auto-resolved :namespace-from-prefix
++                                            :derived-location])
++                       (assoc-some! :name (name (:name usage)))
++                       (assoc-some! :filename filename)
++                       (assoc-some! :lang (when (= :cljc (:base-lang ctx)) (:lang ctx)))
++                       (assoc-some! :from-var (:in-def ctx))
++                       (assoc-some! :from (:name (:ns ctx)))
++                       (assoc-some! :context (select-context (:analysis-context ctx) (:context usage)))
++                       (persistent!))]
++        (swap! analysis utils/conj-to :keywords result)))))
+ 
+ (defn reg-protocol-impl!
+   [ctx filename impl-ns protocol-ns protocol-name method-node method-name-node defined-by defined-by->lint-as]
+@@ -195,7 +218,7 @@
+     (when-let [analysis (:analysis ctx)]
+       (let [method-meta (meta method-node)
+             method-name-meta (meta method-name-node)]
+-        (swap! analysis update :protocol-impls conj
++        (swap! analysis utils/conj-to :protocol-impls
+                {:protocol-name protocol-name
+                 :protocol-ns protocol-ns
+                 :method-name (:value method-name-node)
+@@ -220,7 +243,7 @@
+       (let [method-meta (meta method-name-node)
+             k :instance-invocations
+             derived-location (:derived-location method-meta)]
+-        (swap! analysis update k conj
++        (swap! analysis utils/conj-to k
+                (cond->
+                    {:method-name (str method-name-node)
+                     :filename (:filename ctx)
+diff --git a/src/clj_kondo/impl/analysis/java.clj b/src/clj_kondo/impl/analysis/java.clj
+index 3348722cfa1c9e6ae560d472e900701223c814b4..9fa30678aa4b5458d29495786f6911347a0eb22d 100644
+--- a/src/clj_kondo/impl/analysis/java.clj
++++ b/src/clj_kondo/impl/analysis/java.clj
+@@ -236,7 +236,7 @@
+         class-name (str/replace class-name "." "$")]
+     (str prefix class-name)))
+ 
+-(defn ^:private source-is->java-member-definitions [^InputStream source-input-stream filename]
++(defn ^:private source-is->java-member-definitions [^InputStream source-input-stream filename sink]
+   (let [modifier-keyword->flag (modifier-keyword->flag)]
+     (try
+       (when-let [compilation ^CompilationUnit (.orElse (.getResult (.parse (JavaParser.) source-input-stream)) nil)]
+@@ -274,6 +274,11 @@
+           {}
+           (.findAll compilation com.github.javaparser.ast.body.TypeDeclaration)))
+       (catch Throwable e
++        ;; running out of memory says nothing about the source
++        (utils/rethrow-out-of-memory e)
++        ;; nor do other errors, so the result must not be cached
++        (when (and sink (instance? Error e))
++          (reset! (:impure sink) true))
+         (binding [*out* *err*]
+           (println "Error parsing java file" filename "with error" e))))))
+ 
+@@ -294,7 +299,7 @@
+                               (catch Exception e
+                                 (binding [*out* *err*]
+                                   (println "[clj-kondo] WARNING: could not parse class file" filename (str "(" (ex-message e) ")")))))
+-                            (source-is->java-member-definitions is filename)))]
++                            (source-is->java-member-definitions is filename (:sink ctx))))]
+       (doseq [[class-name class-info] class-by-info]
+         (let [flags (:flags class-info)
+               class-def {:class class-name
+@@ -362,7 +367,7 @@
+ 
+ #_:clj-kondo/ignore
+ (comment
+-  (def x (source-is->java-member-definitions (io/input-stream "/Users/borkdude/.cache/clojure-lsp/jdk/java.base/java/lang/System.java") "/Users/borkdude/.cache/clojure-lsp/jdk/java.base/java/lang/System.java"))
++  (def x (source-is->java-member-definitions (io/input-stream "/Users/borkdude/.cache/clojure-lsp/jdk/java.base/java/lang/System.java") "/Users/borkdude/.cache/clojure-lsp/jdk/java.base/java/lang/System.java" nil))
+   x
+   (keys x)
+   (def sys (get x "java.lang.System"))
+diff --git a/src/clj_kondo/impl/analyzer.clj b/src/clj_kondo/impl/analyzer.clj
+index 23d39571319aff8e717374da22b937af22c1e37d..54a1344719590afcd17036098b8943a627e16829 100644
+--- a/src/clj_kondo/impl/analyzer.clj
++++ b/src/clj_kondo/impl/analyzer.clj
+@@ -76,12 +76,11 @@
+                                                           (symbol? v))
+                                                  (atom [])))
+                                              (:arg-types ctx)))
+-                     (assoc-new :len len))]
+-         (into []
+-               (comp (map-indexed (fn [i e]
+-                                    (analyze-expression** (assoc ctx :idx i) e)))
+-                     cat)
+-               children))))))
++                     (assoc-new :len len))
++             idx (volatile! -1)]
++         (utils/mapcat-vec (fn [e]
++                             (analyze-expression** (assoc ctx :idx (vswap! idx inc)) e))
++                           children))))))
+ 
+ (defn or-entry-key
+   "How the key of an :or entry reads: {:sym s} for a binding name, {:key k} for a
+@@ -3300,7 +3299,8 @@
+                                          :lang (:lang ctx)
+                                          :filename (:filename ctx)
+                                          ;; save some memory during dependencies
+-                                         :expr (when-not (:dependencies ctx) expr)
++                                         :expr (when-not (:dependencies ctx)
++                                                 (utils/prune-call-expr expr (or resolved-name fsym)))
+                                          :simple? (simple-symbol? fsym)
+                                          :callstack (:callstack ctx)
+                                          :condition (:condition expr)
+@@ -3986,6 +3986,8 @@
+             (resolve-name ctx true ns-name full-fn-name expr)
+             expr-meta (meta expr)
+             resolved-var-sym (symbol (str resolved-namespace) (str resolved-name))
++            _ (when-let [sink (:sink ctx)]
++                (swap! (:used-syms sink) conj resolved-var-sym))
+             cfg (when-let [in-call-cfg (:config-in-call config)]
+                   (get in-call-cfg resolved-var-sym))
+             cfg (when cfg
+@@ -4050,6 +4052,9 @@
+                                                        :config config
+                                                        :ns ns-name
+                                                        :context (:context ctx)})
++                                             ;; running out of memory says nothing about the source
++                                             (catch OutOfMemoryError e
++                                               (throw e))
+                                              (catch Throwable e
+                                                (findings/reg-finding!
+                                                 ctx
+@@ -4112,7 +4117,7 @@
+                                     :lang lang
+                                     :filename (:filename ctx)
+                                     ;; save some memory during dependencies
+-                                    :expr (when-not dependencies expr)
++                                    :expr (when-not dependencies (utils/prune-call-expr expr (or resolved-name full-fn-name)))
+                                     :simple? (simple-symbol? full-fn-name)
+                                     :callstack (:callstack ctx)
+                                     :condition (:condition expr)
+@@ -4209,7 +4214,7 @@
+                                         :base-lang base-lang
+                                         :lang lang
+                                         :filename (:filename ctx)
+-                                        :expr (when-not dependencies expr)
++                                        :expr (when-not dependencies (utils/prune-call-expr expr (or resolved-name full-fn-name)))
+                                         :callstack (:callstack ctx)
+                                         :condition (:condition expr)
+                                         :config (:config ctx)
+@@ -4543,12 +4548,20 @@
+ 
+ (declare analyze-lifted-expression**)
+ 
++(defn- lift-code-meta
++  "Lifts the metadata of a node in code position, outside the arg types of the
++  enclosing call. Most nodes have none, and then ctx stays as it is."
++  [ctx node]
++  (if (:meta node)
++    (meta/lift-meta-content2 (dissoc ctx :arg-types) node)
++    node))
++
+ (defn analyze-expression**
+   [ctx expr]
+   (when expr
+     (let [expr (if (or (not= :edn (:lang ctx))
+                        (:quoted ctx))
+-                 (meta/lift-meta-content2 (dissoc ctx :arg-types) expr)
++                 (lift-code-meta ctx expr)
+                  expr)
+           lang (:clj-kondo/lang (meta expr))
+           ctx (if (and lang
+@@ -4658,7 +4671,7 @@
+         :list
+         (if-let [function (some->>
+                            (first children)
+-                           (meta/lift-meta-content2 (dissoc ctx :arg-types)))]
++                           (lift-code-meta ctx))]
+           (if (or (:quoted ctx) (= :edn lang))
+             (do (types/add-arg-type-from-expr ctx expr)
+                 (analyze-children (update ctx :callstack (fn [cs]
+@@ -4974,6 +4987,22 @@
+           [only-on-interop
+            (str/includes? input "*warn-on-reflection*")])))))
+ 
++(defn- mark-impure!
++  "For results that must not be cached, e.g. after a StackOverflowError, which
++  depends on the machine."
++  [ctx]
++  (when-let [sink (:sink ctx)]
++    (reset! (:impure sink) true)))
++
++(defn- record-file-effects!
++  "Notes in `sink` what analyzing a file does to the config dir."
++  [sink ctx filename]
++  (when (or (seq @(:inline-configs ctx)) (seq @(:gen-macros ctx)))
++    ;; these write to the config dir, which a cached result can't replay
++    (reset! (:impure sink) true))
++  (when-let [main-ns @(:main-ns ctx)]
++    (swap! (:main-nss sink) conj [main-ns (fs/extension filename)])))
++
+ (defn analyze-input
+   "Analyzes input and returns analyzed defs, calls. Also invokes some
+   linters and returns their findings."
+@@ -5031,6 +5060,8 @@
+                                  (lint-config/lint-config ctx (first (:children parsed))))
+                   nil))
+               nil))
++          (when-let [sink (:sink ctx)]
++            (record-file-effects! sink ctx filename))
+           (when-let [cfg-dir (-> ctx :config :cfg-dir)]
+             (when-let [main-ns @(:main-ns ctx)]
+               (let [configs (-> ctx :inline-configs deref seq)
+@@ -5045,8 +5076,8 @@
+                     (when configs
+                       (cache/with-named-lock (str (io/file ".cache" ".config-lock")) cfg-dir 10
+                         (binding [*print-namespace-maps* false]
+-                          (spit (doto inline-file
+-                                  (io/make-parents)) (apply config/merge-config! configs)))))
++                          (cache/spit-atomically! (doto inline-file
++                                                    (io/make-parents)) (apply config/merge-config! configs)))))
+                     (when-not gen-macros?
+                       (gen-macros/delete-for-file! ctx lang))
+                     (when (and (not configs) (fs/exists? inline-file))
+@@ -5062,6 +5093,9 @@
+             (throw e)
+             (run! #(findings/reg-finding! ctx %) (->findings e filename))))
+         (catch Error e
++          ;; running out of memory says nothing about the source
++          (utils/rethrow-out-of-memory e)
++          (mark-impure! ctx)
+           (if dev?
+             (throw e)
+             (findings/reg-finding! ctx
+diff --git a/src/clj_kondo/impl/analyzer/usages.clj b/src/clj_kondo/impl/analyzer/usages.clj
+index eb75af1605e909c9696da80fcf194f37fafb024b..c8686f971970f737af2dfb06a5e2c2bd62468993 100644
+--- a/src/clj_kondo/impl/analyzer/usages.clj
++++ b/src/clj_kondo/impl/analyzer/usages.clj
+@@ -155,7 +155,7 @@
+          (do
+            (when (:k expr)
+              (analyze-keyword ctx expr opts))
+-           (into [] (mapcat #(analyze-usages2 ctx % opts')) (:children expr)))
++           (utils/mapcat-vec #(analyze-usages2 ctx % opts') (:children expr)))
+          (do
+            (meta/lift-meta-content2 ctx expr true)
+            (case t
+@@ -336,6 +336,6 @@
+                  (when (:k expr)
+                    (analyze-keyword ctx expr opts))))
+              :reader-macro
+-             (into [] (mapcat #(analyze-usages2 ctx % opts')) (rest (:children expr)))
++             (utils/mapcat-vec #(analyze-usages2 ctx % opts') (rest (:children expr)))
+              ;; catch-call
+-             (into [] (mapcat #(analyze-usages2 ctx % opts')) (:children expr)))))))))
++             (utils/mapcat-vec #(analyze-usages2 ctx % opts') (:children expr)))))))))
+diff --git a/src/clj_kondo/impl/cache.clj b/src/clj_kondo/impl/cache.clj
+index 27d0d6515875536d60b498eab6865fc7ffc8be7c..06c9befad172822cc43ac89e8cf73c57e05aebc0 100644
+--- a/src/clj_kondo/impl/cache.clj
++++ b/src/clj_kondo/impl/cache.clj
+@@ -1,12 +1,16 @@
+ (ns clj-kondo.impl.cache
+   {:no-doc true}
+   (:require
++   [clj-kondo.impl.parallel :as parallel]
+    [clj-kondo.impl.types :as types]
+    [clj-kondo.impl.utils :refer [one-of]]
+    [clojure.java.io :as io]
+    [clojure.string :as str]
+    [cognitect.transit :as transit])
+   (:import [java.io RandomAccessFile]
++           [java.nio.file CopyOption Files LinkOption StandardCopyOption]
++           [java.nio.file.attribute BasicFileAttributes]
++           [java.util.concurrent ConcurrentHashMap]
+            [java.util.concurrent.locks ReentrantLock]))
+ 
+ (set! *warn-on-reflection* true)
+@@ -17,10 +21,88 @@
+   (io/resource (str "clj_kondo/impl/cache/built_in/"
+                     (name lang) "/" ns-sym ".transit.json")))
+ 
++(defn write-atomically!
++  "Calls `write` with an output stream and replaces `file` with what it wrote, so
++  that a killed process or a concurrent reader never sees a partial file."
++  [^java.io.File file write]
++  (let [tmp (io/file (str (.getPath file) "." (java.util.UUID/randomUUID) ".tmp"))]
++    (try
++      (with-open [out (java.io.FileOutputStream. tmp)]
++        (write out))
++      (try
++        (Files/move (.toPath tmp) (.toPath file)
++                    (into-array CopyOption [StandardCopyOption/ATOMIC_MOVE
++                                            StandardCopyOption/REPLACE_EXISTING]))
++        (catch java.nio.file.AtomicMoveNotSupportedException _
++          (Files/move (.toPath tmp) (.toPath file)
++                      (into-array CopyOption [StandardCopyOption/REPLACE_EXISTING]))))
++      ;; like `spit` and `io/copy`: callers return this as "no source to lint"
++      nil
++      (finally
++        (.delete tmp)))))
++
++(defn spit-atomically!
++  "Like `spit`, see `write-atomically!`."
++  [^java.io.File file content]
++  (write-atomically! file (fn [^java.io.OutputStream out]
++                            (.write out (.getBytes (str content) "UTF-8")))))
++
+ (defn cache-file ^java.io.File [cache-dir lang ns-sym]
+   (io/file cache-dir (name lang) (str ns-sym ".transit.json")))
+ 
+-(defn from-cache-1 [cache-dir lang ns-sym]
++;;;; In-memory caching, for repeated runs on single files in a long lived process
++
++(def ^:dynamic *in-memory*
++  "When true, decoded cache entries and the resolved config are kept in memory
++  and reused as long as the files they were read from are unchanged."
++  false)
++
++(def ^:dynamic *read-only*
++  "When true, the cache is read as usual, but nothing is written to it."
++  false)
++
++(defn file-stamp
++  "Value which changes when `f` is written, or nil when `f` doesn't exist. For a
++  directory it changes when entries are added to or removed from it."
++  [^java.io.File f]
++  (try
++    (let [^BasicFileAttributes attrs
++          (Files/readAttributes (.toPath f) BasicFileAttributes
++                                ^"[Ljava.nio.file.LinkOption;" (make-array LinkOption 0))]
++      [(.lastModifiedTime attrs) (.size attrs) (.fileKey attrs)])
++    (catch java.io.IOException _ nil)))
++
++(def ^:private max-memory-entries 4000)
++
++(def ^:private ^ConcurrentHashMap memory (ConcurrentHashMap.))
++
++(defn- remember [k stamp data]
++  (when (>= (.size memory) max-memory-entries)
++    (.clear memory))
++  (.put memory k [stamp data])
++  data)
++
++(defn- read-cache-resource [resource source]
++  (assoc
++   (with-open [is (io/input-stream resource)]
++     (transit/read (transit/reader is :json)))
++   :source source))
++
++(defn- from-memory [cache-dir lang ns-sym]
++  (let [f (when cache-dir (cache-file cache-dir lang ns-sym))
++        stamp (when f (file-stamp f))
++        k (if stamp (.getPath ^java.io.File f) [lang (str ns-sym)])]
++    (if-let [[cached-stamp data] (.get memory k)]
++      (if (= cached-stamp stamp)
++        data
++        (remember k stamp (read-cache-resource f :disk)))
++      (remember k stamp
++                (if stamp
++                  (read-cache-resource f :disk)
++                  (when-let [resource (built-in-cache-resource lang ns-sym)]
++                    (read-cache-resource resource :built-in)))))))
++
++(defn- from-disk [cache-dir lang ns-sym]
+   (when-let [{:keys [resource source]}
+              (or (when cache-dir
+                    (let [f (cache-file cache-dir lang ns-sym)]
+@@ -30,10 +112,12 @@
+                  (when-let [resource (built-in-cache-resource lang ns-sym)]
+                    {:source :built-in
+                     :resource resource}))]
+-    (assoc
+-     (with-open [is (io/input-stream resource)]
+-       (transit/read (transit/reader is :json)))
+-     :source source)))
++    (read-cache-resource resource source)))
++
++(defn from-cache-1 [cache-dir lang ns-sym]
++  (if *in-memory*
++    (from-memory cache-dir lang ns-sym)
++    (from-disk cache-dir lang ns-sym)))
+ 
+ (defn skip-write?
+   [^java.io.File config-dir ^String filename]
+@@ -62,21 +146,34 @@
+         (proxy-super flush)
+         (proxy-super close)))))
+ 
++(defn- write-ns-data [^java.io.OutputStream out ns-sym ns-data]
++  (with-open [os (no-flush-output-stream out)]
++    (let [writer (transit/writer os :json)]
++      (try (transit/write writer ns-data)
++           (catch Exception e
++             (binding [*out* *err*]
++               (println "[clj-kondo] WARNING: could not serialize cache data for namespace" ns-sym))
++             (throw e))))))
++
+ (defn to-cache
+   "Writes ns-data to cache-dir. Always use with `with-cache`."
+   [config-dir cache-dir lang ns-sym ns-data]
+   (let [filename (:filename ns-data)]
+     (when-not (skip-write? config-dir filename)
+       (let [file (cache-file cache-dir lang ns-sym)
+-            _ (io/make-parents file)
+-            os (io/output-stream file)]
+-        (with-open [os (no-flush-output-stream os)]
+-          (let [writer (transit/writer os :json)]
+-            (try (transit/write writer ns-data)
+-                 (catch Exception e
+-                   (binding [*out* *err*]
+-                     (println "[clj-kondo] WARNING: could not serialize cache data for namespace" ns-sym))
+-                   (throw e)))))))))
++            _ (io/make-parents file)]
++        (try
++          (write-atomically! file #(write-ns-data % ns-sym ns-data))
++          (finally
++            ;; after writing, so that no reader can remember the old content
++            (.remove memory (.getPath file))))))))
++
++(defn- to-sink
++  "Collects what `to-cache` would write, for a later `write-entries!`."
++  [sink lang ns-sym ns-data]
++  (let [out (java.io.ByteArrayOutputStream.)]
++    (write-ns-data out ns-sym ns-data)
++    (swap! (:entries sink) conj [lang ns-sym (:filename ns-data) (.toByteArray out)])))
+ 
+ (def ^:dynamic *lock-file-name* "lock")
+ 
+@@ -106,7 +203,12 @@
+                          (str "Clj-kondo cache is locked by other thread or process.")))
+                  (do (Thread/sleep backoff#)
+                      (recur (inc retry#)
+-                            (* 2 backoff#)))))))))))
++                            (min 200 (* 2 backoff#))))))))))))
++
++(def max-lock-retries
++  "Other processes may hold the lock while writing many entries, waits for about
++  30 seconds."
++  150)
+ 
+ (defmacro with-thread-lock [& body]
+   `(do
+@@ -124,29 +226,70 @@
+        (with-cache ~cache-dir ~max-retries
+          ~@body))))
+ 
+-(defn load-when-missing [idacs cache-dir lang ns-sym]
++(defn- prefetch
++  "Reads the cache entries of the namespaces and classes used, in parallel.
++  Returns a delay by lang and name."
++  [idacs cache-dir]
++  (let [names (into []
++                    (comp cat (distinct))
++                    [(for [[lang nss] (:used-namespaces idacs)
++                           lang (if (identical? :clj lang)
++                                  [:clj :cljc]
++                                  [:clj :cljs :cljc])
++                           ns-sym nss
++                           :when (not (string? (-> ns-sym meta :raw-name)))
++                           :when (not (get-in idacs [lang :defs ns-sym]))]
++                       [lang ns-sym])
++                     (map (fn [usage] ["java" (:class usage)])
++                          (:java-class-usages idacs))])]
++    (into {}
++          cat
++          (parallel/pmap-indexed
++           (fn [_ names]
++             (mapv (fn [[lang nm :as k]]
++                     [k (try
++                          (let [data (from-cache-1 cache-dir lang nm)]
++                            (delay data))
++                          ;; as when read where it is needed
++                          (catch Throwable e
++                            (delay (throw e))))])
++                   names))
++           (partition-all 16 names)))))
++
++(defn- from-cache [prefetched cache-dir lang nm]
++  (if-let [data (get prefetched [lang nm])]
++    @data
++    (from-cache-1 cache-dir lang nm)))
++
++(defn load-when-missing [idacs prefetched cache-dir lang ns-sym]
+   (if (string? (-> ns-sym meta :raw-name))
+     ;; if raw-name is a string, the source is JavaScript, there is no point in
+     ;; searching for that
+     idacs
+     (let [path [lang :defs ns-sym]]
+       (if-not (get-in idacs path)
+-        (if-let [data (from-cache-1 cache-dir lang ns-sym)]
++        (if-let [data (from-cache prefetched cache-dir lang ns-sym)]
+           (let [idacs (update idacs :linted-namespaces conj ns-sym)
+                 res (assoc-in idacs path data)]
+-            ;; proxied-namespaces are here because of potemkin/import-vars since
+-            ;; import-vars only supports clj and not cljs, we're fine with loading
+-            ;; these namespace only with the current language (which is :clj)
++            ;; proxied-namespaces are here because of potemkin/import-vars. The
++            ;; importing and the imported namespace can have different file
++            ;; extensions, so also look for them in the clj and cljc caches.
+             (if-let [proxied (:proxied-namespaces data)]
+-              (reduce #(load-when-missing %1 cache-dir lang %2) res proxied)
++              (reduce (fn [idacs [proxied-ns proxied-lang]]
++                        (load-when-missing idacs prefetched cache-dir
++                                           proxied-lang proxied-ns))
++                      res
++                      (for [proxied-ns proxied
++                            proxied-lang (distinct [lang :clj :cljc])]
++                        [proxied-ns proxied-lang]))
+               res))
+           idacs)
+         (update idacs :linted-namespaces conj ns-sym)))))
+ 
+ (defn update-defs
+-  "Resolve types of defs. Optionally store to cache. Return defs with
+-  resolved types for linting.."
+-  [idacs config-dir cache-dir lang defs]
++  "Resolve types of defs. Return defs with resolved types for linting. Calls
++  `(store! lang ns-name ns-data)` for the ones of this run."
++  [idacs store! lang defs]
+   (let [resolve-types (types/resolve-types-fn idacs)]
+     (persistent!
+      (reduce-kv (fn [m ns-nm ns-data]
+@@ -162,8 +305,8 @@
+                             (resolve-types ns-data))
+                           ns-data)]
+                     ;; (when resolve? (prn ns-data))
+-                    (when (and cache-dir resolve?)
+-                      (to-cache config-dir cache-dir lang ns-nm ns-data))
++                    (when resolve?
++                      (store! lang ns-nm ns-data))
+                     (assoc! m ns-nm ns-data)))
+                 (transient {})
+                 defs))))
+@@ -171,14 +314,22 @@
+ (defn sync-cache*
+   "Reads required namespaces from cache and combines them with the
+   namespaces we linted in this run."
+-  [idacs config-dir cache-dir]
++  [idacs config-dir cache-dir sink parallel?]
+   ;; first load all idacs so we can resolve types
+   (let [idacs (assoc idacs :linted-namespaces #{})
++        prefetched (when parallel?
++                     (prefetch idacs cache-dir))
++        to-store (java.util.ArrayList.)
++        store! (fn [lang nm data]
++                 (cond *read-only* nil
++                       sink (to-sink sink lang nm data)
++                       (and parallel? cache-dir) (.add to-store [lang nm data])
++                       cache-dir (to-cache config-dir cache-dir lang nm data)))
+         idacs
+         (reduce (fn [idacs lang]
+                   (let [required-namespaces (get-in idacs [:used-namespaces lang])]
+                     (reduce (fn [idacs lang]
+-                              (reduce #(load-when-missing %1 cache-dir lang %2)
++                              (reduce #(load-when-missing %1 prefetched cache-dir lang %2)
+                                       idacs
+                                       required-namespaces))
+                             idacs
+@@ -190,16 +341,25 @@
+         idacs (reduce (fn [idacs lang]
+                         (update-in idacs [lang :defs]
+                                    (fn [defs]
+-                                     (update-defs idacs config-dir cache-dir lang defs))))
++                                     (update-defs idacs store! lang defs))))
+                       idacs
+                       [:clj :cljs :cljc])
+         _ (doseq [[clazz mems] (:java-member-definitions idacs)]
+-            (to-cache config-dir cache-dir "java" clazz mems))
++            ;; without a cache dir they would go to a folder of the current directory
++            (when (or sink cache-dir)
++              (store! "java" clazz mems)))
++        ;; every entry has a file of its own
++        _ (parallel/pmap-indexed
++           (fn [_ entries]
++             (run! (fn [[lang nm data]]
++                     (to-cache config-dir cache-dir lang nm data))
++                   entries))
++           (partition-all 16 (vec to-store)))
+         idacs (let [jcu (:java-class-usages idacs)
+                     classes-to-load (distinct (map :class jcu))]
+                 (reduce (fn [idacs class-to-load]
+                           (if-not (get-in idacs [:java-member-definitions class-to-load])
+-                            (if-let [clazz-data (from-cache-1 cache-dir "java" class-to-load)]
++                            (if-let [clazz-data (from-cache prefetched cache-dir "java" class-to-load)]
+                               (assoc-in idacs [:java-member-definitions class-to-load] clazz-data)
+                               idacs)
+                             idacs))
+@@ -207,12 +367,35 @@
+                         classes-to-load))]
+     idacs))
+ 
+-(defn sync-cache [idacs config-dir cache-dir]
+-  (if cache-dir
+-    (with-thread-lock
+-      (with-cache cache-dir 6
+-        (sync-cache* idacs config-dir cache-dir)))
+-    (sync-cache* idacs config-dir cache-dir)))
++(defn sync-cache
++  ([idacs config-dir cache-dir]
++   (sync-cache idacs config-dir cache-dir nil))
++  ([idacs config-dir cache-dir sink]
++   (sync-cache idacs config-dir cache-dir sink false))
++  ([idacs config-dir cache-dir sink parallel?]
++   ;; entries are replaced as a whole, so reading them needs no lock
++   (if (and cache-dir (not *read-only*))
++     (with-thread-lock
++       (with-cache cache-dir max-lock-retries
++         (sync-cache* idacs config-dir cache-dir sink parallel?)))
++     (sync-cache* idacs config-dir cache-dir sink parallel?))))
++
++(defn write-entries!
++  "Writes serialized cache entries, `[lang ns-sym filename bytes]`, in order,
++  so the last entry of a namespace wins."
++  [config-dir cache-dir entries]
++  (with-thread-lock
++    (with-cache cache-dir max-lock-retries
++      (let [made (java.util.HashSet.)]
++        (doseq [[lang ns-sym filename ^bytes content] entries]
++          (when-not (skip-write? config-dir filename)
++            (let [file (cache-file cache-dir lang ns-sym)
++                  parent (.getParentFile file)]
++              (when (.add made parent)
++                (.mkdirs parent))
++              (write-atomically! file (fn [^java.io.OutputStream out]
++                                        (.write out content)))
++              (.remove memory (.getPath file)))))))))
+ 
+ ;;;; Scratch
+ 
+diff --git a/src/clj_kondo/impl/core.clj b/src/clj_kondo/impl/core.clj
+index 75931542bcae9ed7729e24060fe52dcd751298d2..d6252e6c7900bf3abab85042a36ad93bc74b5617 100644
+--- a/src/clj_kondo/impl/core.clj
++++ b/src/clj_kondo/impl/core.clj
+@@ -5,8 +5,12 @@
+    [babashka.fs :as fs]
+    [clj-kondo.impl.analysis.java :as java]
+    [clj-kondo.impl.analyzer :as ana]
++   [clj-kondo.impl.cache :as cache]
+    [clj-kondo.impl.config :as config]
+    [clj-kondo.impl.findings :as findings]
++   [clj-kondo.impl.namespace :as namespace]
++   [clj-kondo.impl.parallel :as parallel]
++   [clj-kondo.impl.shard :as shard]
+    [clj-kondo.impl.utils :as utils :refer [one-of print-err! map-vals assoc-some
+                                            ->uri]]
+    [clojure.edn :as edn]
+@@ -49,11 +53,25 @@
+ 
+ ;;;; process config
+ 
++(def ^:dynamic *config-deps*
++  "When bound to an atom, collects the stamps of the files and directories the
++  resolved config depends on."
++  nil)
++
++(defn- depend-on! [^java.io.File f]
++  (when *config-deps*
++    (let [path (.getPath f)]
++      (when-not (contains? @*config-deps* path)
++        ;; stamped before being read, so a concurrent change is noticed
++        (swap! *config-deps* assoc path (cache/file-stamp f))))))
++
++
+ (declare read-edn-file)
+ 
+ (defn read-fn
+   [^java.io.File cfg-file process-fn file-to-read]
+   (let [f (io/file (.getParent cfg-file) file-to-read)]
++    (depend-on! f)
+     (if (.exists f)
+       (process-fn f)
+       (binding [*out* *err*]
+@@ -68,6 +86,7 @@
+       }}))
+ 
+ (defn read-edn-file [^java.io.File f]
++  (depend-on! f)
+   (try (edn/read-string (opts f) (slurp f))
+        (catch Exception e
+          (binding [*out* *err*]
+@@ -92,6 +111,7 @@
+   ([dir]
+    (let [cfg (let [dir (io/file dir)
+                    f (io/file dir "config.edn")]
++               (depend-on! f)
+                (when (.exists f)
+                  (read-edn-file f)))]
+      (process-cfg-dir dir cfg)))
+@@ -102,8 +122,10 @@
+ (defn sanitize-path [cfg-dir path]
+   (let [f (io/file path)]
+     (if (.isAbsolute f)
+-      (when (.exists f) f)
++      (do (depend-on! f)
++          (when (.exists f) f))
+       (let [f (io/file cfg-dir path)]
++        (depend-on! f)
+         (when (.exists f)
+           f)))))
+ 
+@@ -114,6 +136,7 @@
+   (let [home-dir (if-let [xdg-config-home (System/getenv "XDG_CONFIG_HOME")]
+                    (io/file xdg-config-home "clj-kondo")
+                    (io/file (System/getProperty "user.home") ".config" "clj-kondo"))]
++    (depend-on! home-dir)
+     (when (.exists home-dir)
+       (process-cfg-dir home-dir))))
+ 
+@@ -145,9 +168,25 @@
+                                  4
+                                  3)}))))
+ 
++(defn- depend-on-dirs!
++  "Depend on `dir` and its non hidden subdirectories, where configs are
++  discovered."
++  [^java.io.File dir depth]
++  (depend-on! dir)
++  (when (pos? depth)
++    (run! (fn [^java.io.File child]
++            (when (and (.isDirectory child)
++                       (not (str/starts-with? (.getName child) ".")))
++              (depend-on-dirs! child (dec depth))))
++          (.listFiles dir))))
++
+ (defn resolve-config [^java.io.File cfg-dir configs ignore-home? debug]
++  (when (and *config-deps* cfg-dir)
++    (depend-on-dirs! cfg-dir 2)
++    (depend-on-dirs! (io/file cfg-dir "imports") 3))
+   (let [local-config (when cfg-dir
+                        (let [f (io/file cfg-dir "config.edn")]
++                         (depend-on! f)
+                          (when (.exists f)
+                            (read-edn-file f))))
+         auto-load-configs? (and cfg-dir
+@@ -190,6 +229,35 @@
+                      :use-import-dir (or import-dir-exists
+                                          (not root-imports))))))
+ 
++(def ^:private resolved-configs (atom {}))
++
++(defn- up-to-date? [deps]
++  (every? (fn [[path stamp]]
++            (= stamp (cache/file-stamp (io/file path))))
++          deps))
++
++(defn resolve-config-in-memory
++  "Like `resolve-config`, but when `cache/*in-memory*` is true reuses the last
++  result as long as the files and directories it was read from are unchanged."
++  [^java.io.File cfg-dir configs ignore-home? debug]
++  (if (or (not cache/*in-memory*) debug)
++    (resolve-config cfg-dir configs ignore-home? debug)
++    (let [k [(some-> cfg-dir (.getPath)) configs ignore-home?]
++          cached (get @resolved-configs k)
++          config (if (and cached (up-to-date? (:deps cached)))
++                   (:config cached)
++                   (let [deps (atom {})
++                         config (binding [*config-deps* deps]
++                                  (resolve-config cfg-dir configs ignore-home? debug))]
++                     (swap! resolved-configs
++                            #(assoc (if (< (count %) 16) % {}) k {:deps @deps :config config}))
++                     config))]
++      ;; hook lookups are cached per identity of the hooks config and must be
++      ;; redone in each run, to reload changed hooks
++      (if-let [hooks (:hooks config)]
++        (assoc config :hooks (vary-meta hooks assoc ::run (Object.)))
++        config))))
++
+ ;;;; process cache
+ 
+ (defn resolve-cache-dir [cfg-dir cache cache-dir]
+@@ -232,6 +300,11 @@
+ 
+ ;;;; jar processing
+ 
++(defn analyze?
++  "Are sources analyzed at all? Not when only copying configs."
++  [ctx]
++  (boolean (or (:analysis ctx) (not (:skip-lint ctx)))))
++
+ (defn copy-config-entry
+   [ctx entry-name source cfg-dir use-import-dir?]
+   (try
+@@ -244,7 +317,7 @@
+       (when-not (and (.isFile ^java.io.File dest) (= source (slurp dest)))
+         (swap! (:detected-configs ctx) conj (str copied-dir))
+         (io/make-parents dest)
+-        (spit dest source)))
++        (cache/spit-atomically! dest source)))
+     (catch Exception e (prn (.getMessage e)))))
+ 
+ (defn sources-from-jar
+@@ -252,9 +325,14 @@
+   (with-open [jar (JarFile. jar-file)]
+     (let [cfg-dir (:config-dir ctx)
+           entries (enumeration-seq (.entries jar))
++          jar-entry-filter (when-let [f (:jar-entry-filter ctx)]
++                             (partial f (.getCanonicalPath jar-file)))
+           entries (filter (fn [^JarFile$JarFileEntry x]
+                             (let [nm (.getName x)]
+-                              (when-not (.isDirectory x)
++                              (when (and (not (.isDirectory x))
++                                         (or (nil? jar-entry-filter)
++                                             (str/includes? nm "clj-kondo.exports")
++                                             (jar-entry-filter nm)))
+                                 (when (or (str/ends-with? nm ".class")
+                                           (str/ends-with? nm ".java"))
+                                   (when (and (java/analyze-class-defs? ctx)
+@@ -279,13 +357,19 @@
+       ;; memory at once?
+       (into [] (keep (fn [^JarFile$JarFileEntry entry]
+                        (let [entry-name (.getName entry)
+-                             source (slurp (.getInputStream jar entry))]
+-                         (if (and cfg-dir
+-                                  (str/includes? entry-name "clj-kondo.exports"))
++                             export? (and cfg-dir
++                                          (str/includes? entry-name "clj-kondo.exports"))
++                             source (when (or export? (analyze? ctx))
++                                      (let [^bytes content (with-open [in (.getInputStream jar entry)]
++                                                             (.readAllBytes in))]
++                                        (String. content java.nio.charset.StandardCharsets/UTF_8)))]
++                         (cond
++                           export?
+                            ;; never lint exported hook code
+                            (when (:copy-configs ctx)
+                              ;; only copy when copy-configs is true
+                              (copy-config-entry ctx entry-name source cfg-dir use-import-dir?))
++                           source
+                            {:uri (->uri (str (.getCanonicalPath jar-file)) entry-name nil)
+                             :filename (str (when canonical?
+                                              (str (.getCanonicalPath jar-file) ":"))
+@@ -312,7 +396,7 @@
+       (when-not (and (.isFile ^java.io.File dest) (= (slurp base-file) (slurp dest)))
+         (swap! (:detected-configs ctx) conj (str copied-dir))
+         (io/make-parents dest)
+-        (io/copy (io/file base-file) dest)))
++        (cache/write-atomically! dest #(io/copy (io/file base-file) %))))
+     (catch Exception e (prn (.getMessage e)))))
+ 
+ (defn seen?
+@@ -360,7 +444,7 @@
+                       ;; only copy when copy-configs is true
+                       (copy-config-file ctx file cfg-dir use-import-dir?))
+                     (cond
+-                      (and can-read? source?)
++                      (and can-read? source? (analyze? ctx))
+                       {:uri (->uri nil nil nm)
+                        :filename nm
+                        :source (slurp file)
+@@ -382,29 +466,173 @@
+                              (prn e))))
+       (recur))))
+ 
++(defn java-class-usages->analysis [usages]
++  (into [] (comp (remove #(false? (-> % :config :analysis)))
++                 (map #(dissoc % :config)))
++        usages))
++
++(defn- contributed?
++  "Whether a file added something to namespace `ns`, other than starting in it
++  as every file does in `user`."
++  [ns]
++  (or (:declared ns)
++      (not (:synthetic-init ns))
++      (some #(seq (get ns %))
++            [:vars :used-vars :bindings :used-bindings :destructuring-defaults
++             :aliases :used-aliases :required :imports :used-imports
++             :used-referred-vars :protocol-impls :unresolved-symbols
++             :unresolved-vars :unresolved-namespaces])))
++
++(defn- defined-namespaces
++  "The paths of the namespaces that a shard contributes to."
++  [shard]
++  (for [[base-lang langs] (:namespaces shard)
++        [lang nss] langs
++        [ns-name ns] nss
++        :when (contributed? ns)]
++    [base-lang lang ns-name]))
++
++(defn- merge-namespaces [a b]
++  ;; only namespaces that files merely start in can be in both
++  (let [merge-ns (fn [a b]
++                   (if (or (contributed? b) (not (contributed? a)))
++                     b
++                     a))]
++    (merge-with (fn [a b]
++                  (merge-with #(merge-with merge-ns %1 %2) a b))
++                a b)))
++
++(def ^:private indexed-buckets
++  "Analysis that linking needs, so it isn't handed over."
++  [:java-class-definitions :java-member-definitions])
++
++(defn- hand-over-analysis
++  "Gives the analysis of a shard to :on-analysis of ctx, when there is such a
++  function, instead of keeping it. Shards are handed over by any thread, in any
++  order: `idx` tells their position. The analysis of files handed over again
++  in the :analyzing phase replaces what was said about them before: files sharing
++  a namespace are analyzed a second time, after all others. Linting hands over
++  the same idx once per linter, to be added up."
++  [{:keys [on-analysis] :as _ctx} phase idx shard]
++  (if (and on-analysis (:analysis shard))
++    (let [analysis (:analysis shard)
++          kept (select-keys analysis indexed-buckets)]
++      (on-analysis phase idx (cond-> (apply dissoc analysis indexed-buckets)
++                               (seq (:java-class-usages shard))
++                               (assoc :java-class-usages
++                                      (java-class-usages->analysis (:java-class-usages shard)))))
++      (assoc shard :analysis kept))
++    shard))
++
++(defn- merge-shard! [ctx shard]
++  (doseq [[k v] shard
++          :let [a (get ctx k)]]
++    (swap! a (fn [prev]
++               (case k
++                 (:findings :deferred-conditions :deferred-core-redefs :kw-lookups
++                            :java-class-usages :calls-without-analyzer)
++                 (into prev v)
++                 (:analysis :used-namespaces) (merge-with into prev v)
++                 :ignores (merge-with merge prev v)
++                 :namespaces (merge-namespaces prev v))))))
++
++(defn- reg-not-processed! [ctx filename]
++  (when-not (:skip-lint ctx)
++    (findings/reg-finding! ctx {:filename filename
++                                :type :file
++                                :col 0
++                                :row 0
++                                :message "Could not process file."}))
++  nil)
++
++(defn- analyze-shards
++  "Analyzes groups of sources in parallel, returning (f idx shard) for the shard
++  of each, computed by the thread which analyzed it."
++  [ctx groups dev? f]
++  (parallel/pmap-indexed
++   (fn [idx group]
++     (->>
++      (shard/run-shard
++      (:shard-atoms ctx)
++      (fn []
++        (try
++          (doseq [{:keys [filename source lang uri]} group]
++            (when-let [source (if (delay? source)
++                                (try @source
++                                     (catch OutOfMemoryError e
++                                       (throw e))
++                                     (catch Throwable e
++                                       (if dev?
++                                         (throw e)
++                                         (reg-not-processed! ctx filename))))
++                                source)]
++              (ana/analyze-input ctx filename uri source lang dev?)))
++          (catch Exception e (binding [*out* *err*]
++                               (prn e))))))
++      (f idx)))
++   groups))
++
++(def ^:private namespaces-per-task 16)
++
++(defn lint-namespaces!
++  "Calls `(f ctx)` in parallel, each time with a ctx for some namespaces, with
++  the outcome of a single call for all of them. Only for an `f` that goes
++  through `namespace/list-namespaces` and doesn't change other namespaces."
++  [ctx f]
++  (if (:parallel ctx)
++    (->> (namespace/namespace-paths ctx)
++         (partition-all namespaces-per-task)
++         (parallel/pmap-indexed
++          (fn [idx paths]
++            (->> (shard/run-shard
++                  (select-keys (:shard-atoms ctx) [:findings :analysis])
++                  #(f (assoc ctx :namespace-paths paths)))
++                 (hand-over-analysis ctx :linting idx))))
++         (run! #(merge-shard! ctx %)))
++    (f ctx)))
++
++(defn- connected-groups
++  "Joins the indices of shards contributing to the same namespace."
++  [shards]
++  (let [ns->idxs (reduce (fn [acc [idx shard]]
++                           (reduce #(update %1 %2 (fnil conj []) idx) acc
++                                   (defined-namespaces shard)))
++                         {} (map-indexed vector shards))]
++    (reduce (fn [groups idxs]
++              (let [{joined true others false}
++                    (group-by #(boolean (some (set idxs) %)) groups)]
++                (conj (vec others) (into (sorted-set) cat (cons idxs joined)))))
++            []
++            (filter #(< 1 (count (distinct %))) (vals ns->idxs)))))
++
++(defn- analyze-files!
++  "Analyzes files passed one by one, with the outcome of doing so in the order
++  given. Files don't affect each other, except those of the same namespace:
++  when there are any we analyze them again, together."
++  [ctx sources dev?]
++  (let [sources (vec sources)
++        shards (analyze-shards ctx (mapv vector sources) dev?
++                               #(hand-over-analysis ctx :analyzing %1 %2))
++        groups (connected-groups shards)
++        again (when (seq groups)
++                (analyze-shards (dissoc ctx :file-analyzed-fn)
++                                (mapv #(mapv sources %) groups) dev?
++                                #(hand-over-analysis ctx :analyzing
++                                                     (first (nth groups %1)) %2)))
++        shards (reduce (fn [shards [idxs shard]]
++                         (-> (reduce #(assoc %1 %2 nil) shards idxs)
++                             (assoc (first idxs) shard)))
++                       shards
++                       (map vector groups again))]
++    (run! #(merge-shard! ctx %) shards)))
++
+ (defn parallel-analyze [ctx sources dev?]
+-  (let [source-groups (group-by :group-id sources)
+-        source-groups (filter seq (vals source-groups))
+-        deque (java.util.concurrent.LinkedBlockingDeque. ^java.util.List source-groups)
+-        _ (reset! (:sources ctx) []) ;; clean up garbage
+-        cnt (+ 2 (int (* 0.6 (.. Runtime getRuntime availableProcessors))))
+-        latch (java.util.concurrent.CountDownLatch. cnt)
+-        es (java.util.concurrent.Executors/newFixedThreadPool cnt)
+-        error (java.util.concurrent.atomic.AtomicReference.)]
+-    (dotimes [_ cnt]
+-      (.execute es
+-                (bound-fn []
+-                  (try
+-                    (analyze-task ctx deque dev?)
+-                    (catch Throwable e
+-                      (.compareAndSet error nil e)
+-                      (.clear deque))
+-                    (finally
+-                      (.countDown latch))))))
+-    (.await latch)
+-    (.shutdown es)
+-    (when-let [^Throwable e (.get error)]
+-      (throw e))))
++  (let [grouped (vals (group-by :group-id (filter :group-id sources)))]
++    (reset! (:sources ctx) []) ;; clean up garbage
++    (when (seq grouped)
++      (parallel/run-in-parallel grouped #(analyze-task ctx % dev?)))
++    (when-let [files (seq (remove :group-id sources))]
++      (analyze-files! ctx files dev?))))
+ 
+ ;;;; file processing
+ 
+@@ -520,7 +748,10 @@
+                     (java/reg-class-def! ctx {:filename canonical})
+                     (schedule ctx {:filename fn
+                                    :uri (->uri nil nil fn)
+-                                   :source (slurp file)
++                                   ;; read by the thread analyzing it
++                                   :source (if (:parallel ctx)
++                                             (delay (slurp file))
++                                             (slurp file))
+                                    :lang (lang-from-file path default-language)}
+                               @dev?)))))
+             ;; assume directory
+@@ -549,7 +780,14 @@
+                                     :col 0
+                                     :row 0
+                                     :message "file does not exist"}))))
++      ;; running out of memory says nothing about the source
++      (catch OutOfMemoryError e
++        (throw e))
+       (catch Throwable e
++        (when-let [sink (:sink ctx)]
++          ;; a partial result, which must not be cached
++          (reset! (:impure sink) true)
++          (utils/stderr "[clj-kondo] Could not process" (str path) (str e)))
+         (if @dev?
+           (throw e)
+           (when-not (:skip-lint ctx)
+@@ -660,10 +898,14 @@
+                 (let [vars (:vars v)
+                       filename (:filename v)
+                       deprecated (:deprecated v)
+-                      deprecated (deprecated-val deprecated)]
++                      deprecated (deprecated-val deprecated)
++                      proxied (:proxied-namespaces v)]
+                   (cond-> {:filename filename
+                           lang (format-vars vars)}
+-                    deprecated (assoc :deprecated deprecated))))
++                    deprecated (assoc :deprecated deprecated)
++                    ;; potemkin/import-vars, needed to resolve the imported
++                    ;; vars when this comes from the cache
++                    proxied (assoc :proxied-namespaces proxied))))
+               namespaces)))
+ 
+ (defn namespaces->indexed-defs [ctx]
+@@ -676,7 +918,12 @@
+                                             :cljs)]
+     {:clj {:defs clj}
+      :cljs {:defs cljs}
+-     :cljc {:defs (mmerge cljc-clj cljc-cljs)}}))
++     :cljc {:defs (merge-with (fn [clj cljs]
++                                (let [proxied (into (set (:proxied-namespaces clj))
++                                                    (:proxied-namespaces cljs))]
++                                  (cond-> (merge clj cljs)
++                                    (seq proxied) (assoc :proxied-namespaces proxied))))
++                              cljc-clj cljc-cljs)}}))
+ 
+ (defn java-members->indexed [ctx]
+   (when-let [ana (some-> ctx :analysis deref)]
+diff --git a/src/clj_kondo/impl/gen_macros.clj b/src/clj_kondo/impl/gen_macros.clj
+index 408c9dc23abd42f3b13534ac7ef2857d5c8e0ac2..3185c193074efe70fbc6dce5ab412b9cb09783d8 100644
+--- a/src/clj_kondo/impl/gen_macros.clj
++++ b/src/clj_kondo/impl/gen_macros.clj
+@@ -134,7 +134,7 @@
+ (defn- write-file! [^File f gen-ns orig-ns aliases referred-vars top-forms]
+   (if (seq top-forms)
+     (do (io/make-parents f)
+-        (spit f (str (ns-form-string gen-ns orig-ns aliases referred-vars)
++        (cache/spit-atomically! f (str (ns-form-string gen-ns orig-ns aliases referred-vars)
+                      (str/join "\n\n" (map str top-forms))
+                      "\n")))
+     (when (fs/exists? f)
+@@ -169,7 +169,7 @@
+             :let [ns-form (subs s 0 ns-form-end)
+                   ns-form' (str/replace ns-form from to)]
+             :when (not= ns-form ns-form')]
+-      (spit g (str ns-form' (subs s ns-form-end))))))
++      (cache/spit-atomically! g (str ns-form' (subs s ns-form-end))))))
+ 
+ (defn record!
+   "Push an entry onto the per-file `:gen-macros` ctx atom and rewrite the
+diff --git a/src/clj_kondo/impl/linters.clj b/src/clj_kondo/impl/linters.clj
+index 347ecd6848743ba57c15bcdcbe9f996d26d1ab09..949a11d579bdb43f4ce50106b0f927d2ce581651 100644
+--- a/src/clj_kondo/impl/linters.clj
++++ b/src/clj_kondo/impl/linters.clj
+@@ -865,11 +865,11 @@
+                          filename row end-row col end-col))))
+ 
+ (defn lint-resolved-call!
++  "ctx has the :base-lang and the :lang of the call."
+   [ctx idacs config namespaces linted-namespaces base-lang call call? unresolved? in-comment]
+   (let [call-fn-name (:name call)
+         caller-ns-sym (:ns call)
+         call-lang (:lang call)
+-        ctx (assoc ctx :lang call-lang :base-lang base-lang)
+         caller-ns (get-in namespaces
+                           [base-lang call-lang caller-ns-sym])
+         resolved-ns (:resolved-ns call)
+@@ -917,10 +917,18 @@
+         _ (reg-unresolved-symbol-usage! ctx call call? unresolved-var valid-call? caller-ns-sym call-fn-name name-row name-col name-end-row name-end-col row col end-row end-col)
+         fn-ns (:ns called-fn)
+         resolved-ns (or fn-ns resolved-ns)
+-        _ (when (and (:analysis ctx) (not (:interop? call))
+-                     (not (:skip-analysis (meta (:expr call))))
+-                     (not (false? (-> call :config :analysis))))
+-            (analysis/reg-usage! ctx call resolved-ns base-lang called-fn))]
++        analysis? (and (:analysis ctx) (not (:interop? call))
++                       (not (:skip-analysis (meta (:expr call))))
++                       (not (false? (-> call :config :analysis))))
++        _ (when analysis?
++            (analysis/reg-usage! ctx call resolved-ns base-lang called-fn))
++        ;; usages which can't be told from the text or the analysis of the file
++        _ (when-let [on-hidden-use (:on-hidden-use ctx)]
++            (when (or (not analysis?)
++                      (not name-row)
++                      (:derived-location name-meta)
++                      (:derived-location call))
++              (on-hidden-use filename resolved-ns call-fn-name)))]
+     (when valid-call?
+       (lint-valid-call! ctx idacs config call called-fn resolved-ns refer-alls))))
+ 
+@@ -930,7 +938,15 @@
+   [ctx idacs]
+   (let [config (:config ctx)
+         linted-namespaces (:linted-namespaces idacs)
+-        namespaces @(:namespaces ctx)]
++        namespaces @(:namespaces ctx)
++        ;; calls mostly come in runs of the same language
++        last-ctx (volatile! ctx)
++        lang-ctx (fn [base-lang lang]
++                   (let [prev @last-ctx]
++                     (if (and (identical? base-lang (:base-lang prev))
++                              (identical? lang (:lang prev)))
++                       prev
++                       (vreset! last-ctx (assoc ctx :lang lang :base-lang base-lang)))))]
+     ;; (prn :from-cache from-cache)
+     (doseq [ns (namespace/list-namespaces ctx)
+             :let [base-lang (:base-lang ns)]
+@@ -942,7 +958,8 @@
+                   in-comment (:in-comment call)
+                   unresolved-ns (:unresolved-ns call)]
+             :when (not unresolved-ns)]
+-      (lint-resolved-call! ctx idacs config namespaces linted-namespaces base-lang call call? unresolved? in-comment))))
++      (lint-resolved-call! (lang-ctx base-lang (:lang call)) idacs config namespaces
++                           linted-namespaces base-lang call call? unresolved? in-comment))))
+ 
+ (defn- lint-aliased-referred-var! [ctx ns]
+   (when-not (utils/linter-disabled? ctx :aliased-referred-var)
+diff --git a/src/clj_kondo/impl/namespace.clj b/src/clj_kondo/impl/namespace.clj
+index 278634d5945986c17e773819423b03d29692115f..867038c2d9a126a5e74272dc3a2b0fc86d9cf60c 100644
+--- a/src/clj_kondo/impl/namespace.clj
++++ b/src/clj_kondo/impl/namespace.clj
+@@ -106,6 +106,24 @@
+                      :unknown-ns-option
+                      (str "Unknown ns option: " clause)))))))
+ 
++(defn- note-registration!
++  "Tells the `:regs` of a sink which files declare a namespace, continue it with
++  `in-ns`, define vars in it or only start in it as every file does in `user`,
++  in order. The cache entries of two runs can only be combined as those of a
++  single one when this is known."
++  [ctx base-lang ns-sym filename kind]
++  (when-let [regs (:regs (:sink ctx))]
++    (let [k [base-lang ns-sym]
++          v [filename kind]]
++      (swap! regs update k (fn [vs]
++                             (cond
++                               (= v (peek vs)) vs
++                               ;; of the files only starting here the last one
++                               ;; is enough
++                               (and (= :start kind) (= :start (second (peek vs))))
++                               (conj (pop vs) v)
++                               :else (conj (or vs []) v)))))))
++
+ (defn reg-namespace!
+   "Registers namespace. Deep-merges with already registered namespaces
+   with the same name. Returns updated namespace.
+@@ -119,12 +137,28 @@
+   affected, even when files are processed in non-topological order. The
+   synthetic `(ns user)` that analyze-expressions bootstraps every file
+   with does not count either. See #2818."
+-  [{:keys [base-lang lang namespaces]} ns]
++  [{:keys [base-lang lang namespaces] :as ctx} ns]
+   (let [{ns-name :name new-filename :filename ns-type :type} ns
+-        path [base-lang lang ns-name]]
+-    (get-in (swap! namespaces update-in path
++        path [base-lang lang ns-name]
++        synthetic? (:synthetic-init ns)
++        ;; what depends on the file. Every file starts in `user`, so what a file
++        ;; with an `ns` form of that name says must not be replaced by another
++        ;; file, whichever is analyzed first.
++        file-keys [:config :filename]]
++    (when (one-of ns-type [:ns :in-ns])
++      (note-registration! ctx base-lang ns-name new-filename
++                          (if synthetic? :start ns-type)))
++    (cond->
++     (get-in (swap! namespaces update-in path
+                    (fn [prev]
+-                     (let [prev (if (and prev
++                     (let [declared? (:declared prev)
++                           ns (if synthetic?
++                                (if declared? (apply dissoc ns file-keys) ns)
++                                (assoc ns :declared true))
++                           prev (if (or synthetic? declared? (nil? prev))
++                                  prev
++                                  (apply dissoc prev file-keys))
++                           prev (if (and prev
+                                          (identical? :ns ns-type)
+                                          (identical? :ns (:type prev))
+                                          (not (:synthetic-init ns))
+@@ -136,7 +170,9 @@
+                                       (dissoc :var-counts))
+                                   prev)]
+                        (deep-merge prev ns))))
+-            path)))
++             path)
++      ;; the file itself goes on with its own
++      synthetic? (-> (dissoc :config) (merge (select-keys ns file-keys))))))
+ 
+ (defn- var-classfile
+   [{:keys [defined-by->lint-as fixed-arities ns name]}]
+@@ -214,6 +250,7 @@
+                                    :syntax
+                                    (str "Symbols starting or ending with dot (.) are reserved by Clojure: " var-sym) )))
+      (when-not (:skip-reg-var ctx)
++       (note-registration! ctx base-lang ns-sym filename :def)
+        (let [;; don't use reg-finding! in swap since contention can cause it to fire multiple times
+              [old-namespaces _]
+              (swap-vals! namespaces update-in path
+@@ -358,7 +395,6 @@
+   (when-not dependencies
+     (when-not (:interop? usage)
+       (let [outer-lang (ns-lang ctx)
+-            path [base-lang outer-lang ns-sym]
+             usage (if (identical? outer-lang (:lang ctx))
+                     usage
+                     (assoc usage :ns-lang outer-lang))
+@@ -372,17 +408,16 @@
+                            (linter-disabled? ctx :unresolved-symbol))
+                     (assoc usage :unresolved-symbol-disabled? true)
+                     usage)]
+-        (swap! namespaces update-in path
+-               (fn [ns]
+-                 (update ns :used-vars (fnil conj []) usage)))))))
++        (utils/swap-in! namespaces [base-lang outer-lang ns-sym]
++                        update :used-vars (fnil conj []) usage)))))
+ 
+ (defn reg-used-namespace!
+   "Registers usage of required namespaced in ns."
+   [{:keys [base-lang namespaces] :as ctx} ns-sym required-ns-sym]
+-  (swap! namespaces update-in [base-lang (ns-lang ctx) ns-sym :used-namespaces]
++  (utils/swap-in! namespaces [base-lang (ns-lang ctx) ns-sym :used-namespaces]
+          conj required-ns-sym)
+   ;; loads the namespace from the cache
+-  (swap! (:used-namespaces ctx) update base-lang conj required-ns-sym)
++  (swap! (:used-namespaces ctx) utils/conj-to base-lang required-ns-sym)
+   ;; Capture per-usage kind for the macros-from-source feature so the
+   ;; generated hook file can decide between :as and :as-alias on the
+   ;; same evidence the analyzer already collects.
+@@ -395,7 +430,7 @@
+ 
+ (defn reg-proxied-namespaces!
+   [{:keys [base-lang namespaces] :as ctx} ns-sym proxied-ns-syms]
+-  (swap! namespaces update-in [base-lang (ns-lang ctx) ns-sym :proxied-namespaces]
++  (utils/swap-in! namespaces [base-lang (ns-lang ctx) ns-sym :proxied-namespaces]
+          into proxied-ns-syms))
+ 
+ (defn reg-alias!
+@@ -409,8 +444,7 @@
+ 
+ (defn reg-used-alias!
+   [{:keys [namespaces base-lang] :as ctx} ns-name name-sym]
+-  (swap! namespaces update-in
+-         [base-lang (ns-lang ctx) ns-name :used-aliases] conj name-sym))
++  (utils/swap-in! namespaces [base-lang (ns-lang ctx) ns-name :used-aliases] conj name-sym))
+ 
+ (defn reg-binding!
+   [ctx ns-sym binding]
+@@ -423,7 +457,7 @@
+                       (assoc binding :clj-kondo/mark-used true)
+                       binding)
+             {:keys [base-lang namespaces]} ctx]
+-        (swap! namespaces update-in [base-lang (ns-lang ctx) ns-sym :bindings]
++        (utils/swap-in! namespaces [base-lang (ns-lang ctx) ns-sym :bindings]
+                conj binding))))
+   nil)
+ 
+@@ -431,8 +465,8 @@
+   "Registers one default for every binding that reads its key: the default is
+   unused only when none of them is used."
+   [{:keys [base-lang namespaces ns] :as ctx} default bindings]
+-  (swap! namespaces
+-         update-in [base-lang (ns-lang ctx) (:name ns) :destructuring-defaults]
++  (utils/swap-in! namespaces
++         [base-lang (ns-lang ctx) (:name ns) :destructuring-defaults]
+          conj (assoc default :bindings (vec bindings)))
+   nil)
+ 
+@@ -442,7 +476,7 @@
+   (when (and usage (:analyze-locals? ctx) (not (:clj-kondo/mark-used binding)))
+     (analysis/reg-local-usage! ctx filename binding usage))
+   (when-not dependencies
+-    (swap! namespaces update-in [base-lang (ns-lang ctx) ns-sym :used-bindings]
++    (utils/swap-in! namespaces [base-lang (ns-lang ctx) ns-sym :used-bindings]
+            conj binding))
+   (when (and local-use-tracker (identical? binding local-use-target))
+     (swap! local-use-tracker inc))
+@@ -462,7 +496,7 @@
+ 
+ (defn reg-imports!
+   [{:keys [base-lang namespaces] :as ctx} ns-sym imports]
+-  (swap! namespaces update-in [base-lang (ns-lang ctx) ns-sym]
++  (utils/swap-in! namespaces [base-lang (ns-lang ctx) ns-sym]
+          (fn [ns]
+            ;; TODO:
+            ;; (lint-duplicate-imports! ctx (:required ns) ...)
+@@ -491,7 +525,7 @@
+                        (> (count symbol-name) 1)
+                        (str/starts-with? symbol-name "."))
+                       (class-name? symbol-name))))
+-    (swap! (:namespaces ctx) update-in [base-lang (or (:ns-lang sym-info) lang) ns-sym :unresolved-symbols sym]
++    (utils/swap-in! (:namespaces ctx) [base-lang (or (:ns-lang sym-info) lang) ns-sym :unresolved-symbols sym]
+            (fnil conj [])
+            sym-info))
+   nil)
+@@ -505,8 +539,7 @@
+              (let [symbol-name (name sym)]
+                (or (str/starts-with? symbol-name ".")
+                    (class-name? symbol-name))))
+-    (swap! (:namespaces ctx) update-in
+-           [base-lang (or (:ns-lang sym-info) lang) ns-sym :unresolved-vars [resolved-ns sym]]
++    (utils/swap-in! (:namespaces ctx) [base-lang (or (:ns-lang sym-info) lang) ns-sym :unresolved-vars [resolved-ns sym]]
+            (fnil conj [])
+            sym-info))
+   nil)
+@@ -514,25 +547,38 @@
+ (defn reg-used-referred-var!
+   [{:keys [base-lang namespaces] :as ctx}
+    ns-sym var]
+-  (swap! namespaces update-in [base-lang (ns-lang ctx) ns-sym :used-referred-vars]
++  (utils/swap-in! namespaces [base-lang (ns-lang ctx) ns-sym :used-referred-vars]
+          conj var))
+ 
+ (defn reg-referred-all-var!
+   [{:keys [base-lang namespaces] :as ctx}
+    ns-sym referred-all-ns-sym var-sym]
+-  (swap! namespaces update-in [base-lang (ns-lang ctx) ns-sym :refer-alls referred-all-ns-sym :referred]
++  (utils/swap-in! namespaces [base-lang (ns-lang ctx) ns-sym :refer-alls referred-all-ns-sym :referred]
+          conj var-sym))
+ 
+-(defn list-namespaces [{:keys [namespaces]}]
+-  (for [[_base-lang m] @namespaces
+-        [_lang nss] m
+-        [_ns-name ns] nss]
+-    ns))
++(defn namespace-paths
++  "Where to find each namespace, in the order of `list-namespaces`."
++  [{:keys [namespaces]}]
++  (for [[base-lang m] @namespaces
++        [lang nss] m
++        [ns-name _ns] nss]
++    [base-lang lang ns-name]))
++
++(defn list-namespaces
++  "All namespaces, or the ones at :namespace-paths of ctx."
++  [{:keys [namespaces namespace-paths]}]
++  (if namespace-paths
++    (let [nss @namespaces]
++      (map #(get-in nss %) namespace-paths))
++    (for [[_base-lang m] @namespaces
++          [_lang nss] m
++          [_ns-name ns] nss]
++      ns)))
+ 
+ (defn reg-used-import!
+   [{:keys [base-lang namespaces] :as ctx}
+    name-sym ns-sym package class-name expr opts]
+-  (swap! namespaces update-in [base-lang (ns-lang ctx) ns-sym :used-imports]
++  (utils/swap-in! namespaces [base-lang (ns-lang ctx) ns-sym :used-imports]
+          conj class-name)
+   (let [name-meta (meta name-sym)
+         loc (or (meta expr)
+@@ -567,7 +613,7 @@
+                                          ;; we must include the filename here
+                                          ;; see #73
+                                          assoc :filename filename)]
+-            (swap! namespaces update-in [base-lang (ns-lang ctx) ns-sym :unresolved-namespaces unresolved-ns]
++            (utils/swap-in! namespaces [base-lang (ns-lang ctx) ns-sym :unresolved-namespaces unresolved-ns]
+                    (fnil conj [])
+                    unresolved-ns))))))
+ 
+diff --git a/src/clj_kondo/impl/parallel.clj b/src/clj_kondo/impl/parallel.clj
+new file mode 100644
+index 0000000000000000000000000000000000000000..c44aed01ebc25d4fb3704458bcef12c389f0aec3
+--- /dev/null
++++ b/src/clj_kondo/impl/parallel.clj
+@@ -0,0 +1,50 @@
++(ns clj-kondo.impl.parallel
++  {:no-doc true})
++
++(set! *warn-on-reflection* true)
++
++(def ^:dynamic *max-threads*
++  "Number of threads to work with, when not one per core. Callers running short
++  of memory bind it to 1."
++  nil)
++
++(defn threads
++  "Number of threads that `run-in-parallel` works with."
++  []
++  (or *max-threads* (.. Runtime getRuntime availableProcessors)))
++
++(defn run-in-parallel
++  "Runs (work deque) on all cores, each of them taking tasks from the deque."
++  [tasks work]
++  (let [deque (java.util.concurrent.LinkedBlockingDeque. ^java.util.Collection tasks)
++        cnt (threads)
++        latch (java.util.concurrent.CountDownLatch. cnt)
++        es (java.util.concurrent.Executors/newFixedThreadPool cnt)
++        error (java.util.concurrent.atomic.AtomicReference.)]
++    (dotimes [_ cnt]
++      (.execute es
++                (bound-fn []
++                  (try
++                    (work deque)
++                    (catch Throwable e
++                      (.compareAndSet error nil e)
++                      (.clear deque))
++                    (finally
++                      (.countDown latch))))))
++    (.await latch)
++    (.shutdown es)
++    (when-let [^Throwable e (.get error)]
++      (throw e))))
++
++(defn pmap-indexed
++  "Vector of `(f idx x)` for each of xs, computed on all cores."
++  [f xs]
++  (let [results (object-array (count xs))]
++    (run-in-parallel
++     (map-indexed vector xs)
++     (fn [^java.util.concurrent.LinkedBlockingDeque deque]
++       (loop []
++         (when-let [[idx x] (.pollFirst deque)]
++           (aset results idx (f idx x))
++           (recur)))))
++    (vec results)))
+diff --git a/src/clj_kondo/impl/shard.clj b/src/clj_kondo/impl/shard.clj
+new file mode 100644
+index 0000000000000000000000000000000000000000..e1f8afb278f3f8c0961964fac5519e3174c69d0a
+--- /dev/null
++++ b/src/clj_kondo/impl/shard.clj
+@@ -0,0 +1,131 @@
++(ns clj-kondo.impl.shard
++  "Atoms that threads can update without contention nor retries.
++
++  While a thread works on a shard, its updates to shard atoms go to a value
++  local to that shard. Afterwards the shards are merged in a fixed order, so
++  the outcome doesn't depend on timing."
++  {:no-doc true}
++  (:import [clojure.lang IAtom IDeref]))
++
++(set! *warn-on-reflection* true)
++
++(def ^:private ^ThreadLocal current-shard (ThreadLocal.))
++
++(def ^:private ^:const max-atoms 16)
++
++(def ^:private shared
++  "Marks the slot of an atom that isn't local to a shard."
++  (Object.))
++
++(definline ^:private local-shard
++  "The current shard if the atom at `idx` is local to it."
++  [idx]
++  `(let [^"[Ljava.lang.Object;" shard# (.get ^ThreadLocal current-shard)]
++     (when-not (or (nil? shard#)
++                   (identical? shared (aget shard# ~idx)))
++       shard#)))
++
++(deftype ShardAtom [^long idx init ^clojure.lang.Atom global]
++  IDeref
++  (deref [_]
++    (if-let [^objects shard (local-shard idx)]
++      (aget shard idx)
++      (.deref global)))
++  IAtom
++  (swap [_ f]
++    (if-let [^objects shard (local-shard idx)]
++      (let [v (f (aget shard idx))]
++        (aset shard idx v)
++        v)
++      (.swap global f)))
++  (swap [_ f a]
++    (if-let [^objects shard (local-shard idx)]
++      (let [v (f (aget shard idx) a)]
++        (aset shard idx v)
++        v)
++      (.swap global f a)))
++  (swap [_ f a b]
++    (if-let [^objects shard (local-shard idx)]
++      (let [v (f (aget shard idx) a b)]
++        (aset shard idx v)
++        v)
++      (.swap global f a b)))
++  (swap [_ f a b args]
++    (if-let [^objects shard (local-shard idx)]
++      (let [v (apply f (aget shard idx) a b args)]
++        (aset shard idx v)
++        v)
++      (.swap global f a b args)))
++  (compareAndSet [_ old new]
++    (if-let [^objects shard (local-shard idx)]
++      (if (identical? old (aget shard idx))
++        (do (aset shard idx new)
++            true)
++        false)
++      (.compareAndSet global old new)))
++  (reset [_ v]
++    (if-let [^objects shard (local-shard idx)]
++      (do (aset shard idx v)
++          v)
++      (.reset global v)))
++  clojure.lang.IAtom2
++  (swapVals [_ f]
++    (if-let [^objects shard (local-shard idx)]
++      (let [old (aget shard idx)
++            v (f old)]
++        (aset shard idx v)
++        [old v])
++      (.swapVals global f)))
++  (swapVals [_ f a]
++    (if-let [^objects shard (local-shard idx)]
++      (let [old (aget shard idx)
++            v (f old a)]
++        (aset shard idx v)
++        [old v])
++      (.swapVals global f a)))
++  (swapVals [_ f a b]
++    (if-let [^objects shard (local-shard idx)]
++      (let [old (aget shard idx)
++            v (f old a b)]
++        (aset shard idx v)
++        [old v])
++      (.swapVals global f a b)))
++  (swapVals [_ f a b args]
++    (if-let [^objects shard (local-shard idx)]
++      (let [old (aget shard idx)
++            v (apply f old a b args)]
++        (aset shard idx v)
++        [old v])
++      (.swapVals global f a b args)))
++  (resetVals [_ v]
++    (if-let [^objects shard (local-shard idx)]
++      (let [old (aget shard idx)]
++        (aset shard idx v)
++        [old v])
++      (.resetVals global v))))
++
++(defn shard-atoms
++  "A map of shard atoms from a map of initial values."
++  [inits]
++  (assert (<= (count inits) max-atoms))
++  (into {}
++        (map-indexed (fn [idx [k init]]
++                       [k (ShardAtom. idx init (atom init))]))
++        inits))
++
++(defn- slot [^ShardAtom a] (.-idx a))
++
++(defn run-shard
++  "Calls f with the updates to `atoms`, some of a map as made by
++  `shard-atoms`, kept apart. Other shard atoms stay shared. Returns a map with
++  the value of each of them."
++  [atoms f]
++  (let [shard (object-array (repeat max-atoms shared))]
++    (doseq [^ShardAtom a (vals atoms)]
++      (aset shard (slot a) (.-init a)))
++    (.set current-shard shard)
++    (try
++      (f)
++      (finally
++        (.remove current-shard)))
++    (update-vals atoms (fn [a] (aget shard (slot a))))))
+diff --git a/src/clj_kondo/impl/utils.clj b/src/clj_kondo/impl/utils.clj
+index 7519bdd3653653091e9db1fbf3d8106ad7c5f38d..d063641d4c537e633acccc288a4fecfe31266910 100644
+--- a/src/clj_kondo/impl/utils.clj
++++ b/src/clj_kondo/impl/utils.clj
+@@ -15,7 +15,9 @@
+    [clojure.java.io :as io]
+    [clojure.pprint :as pprint]
+    [clojure.set :as set]
+-   [clojure.string :as str]))
++   [clojure.string :as str])
++  (:import
++   [java.util.concurrent ConcurrentHashMap]))
+ 
+ (set! *warn-on-reflection* true)
+ 
+@@ -380,6 +382,53 @@
+       :namespaced-map (every? constant? (-> expr :children first :children))
+       false)))
+ 
++(defn rethrow-out-of-memory [^Throwable e]
++  (when (instance? OutOfMemoryError e)
++    (throw e)))
++
++(def ^:private pruned-token
++  (token-node '_))
++
++(defn- prune-child
++  "`node` without what linting a call to a parent of it doesn't read."
++  [node]
++  (let [children (:children node)]
++    (if (empty? children)
++      node
++      (case (node/tag node)
++        ;; whether these are constant and how many elements they have matters
++        (:vector :set :map)
++        (if (constant? node)
++          node
++          (assoc node :children (if (next children)
++                                  [pruned-token pruned-token]
++                                  [pruned-token])))
++        :namespaced-map node
++        (assoc node :children [])))))
++
++(def ^:private names-reading-arguments
++  "Names of the calls of which linting reads more than the first child."
++  '#{cond if if-let if-not if-some get-in assoc-in update-in is})
++
++(defn prune-call-expr
++  "What we keep of the expression of a call to `call-name` until linting, so the
++  parse trees don't all stay in memory: the position and metadata of the node,
++  and of its children only the first one. A linter reading the arguments of
++  other calls has to be added to `names-reading-arguments`, after which the
++  positions and values of the direct children are kept too, and for collections
++  whether they are constant."
++  [expr call-name]
++  (let [children (:children expr)]
++    (cond
++      (empty? children) expr
++      (contains? names-reading-arguments call-name)
++      (assoc expr :children (mapv prune-child children))
++      :else
++      (let [generated (:clj-kondo.impl/generated expr)]
++        (with-meta (cond-> {:children (list (prune-child (first children)))}
++                     generated (assoc :clj-kondo.impl/generated generated))
++          (meta expr))))))
++
+ (defn boolean-token? [node]
+   (boolean? (:value node)))
+ 
+@@ -446,15 +495,65 @@
+   [f coll]
+   (reduce-map (fn [xf] (fn [m k v] (xf m k (f v)))) coll))
+ 
++(defn- assoc-some-form
++  "The code of (assoc-some m k v k2 v2 ...). All arguments are evaluated in
++  order before the first assoc, as in a function call."
++  [m kvs]
++  (let [msym (gensym "m")
++        syms (vec (repeatedly (count kvs) #(gensym "x")))]
++    `(let [~msym ~m
++           ~@(interleave syms kvs)
++           ~@(mapcat (fn [[k v]]
++                       [msym `(if (nil? ~v) ~msym (assoc ~msym ~k ~v))])
++                     (partition 2 syms))]
++       ~msym)))
++
+ (defn assoc-some
+   "Associates a key with a value in a map, if and only if the value is
+-  not nil. From medley."
++  not nil. From medley. Inlined at call sites, so that several pairs cost no
++  lazy seqs."
++  {:inline (fn [m & kvs] (assoc-some-form m kvs))
++   :inline-arities (fn [n] (and (<= 3 n) (odd? n)))}
+   ([m k v]
+    (if (nil? v) m (assoc m k v)))
+   ([m k v & kvs]
+-   (reduce (fn [m [k v]] (assoc-some m k v))
+-           (assoc-some m k v)
+-           (partition 2 kvs))))
++   (loop [m (assoc-some m k v)
++          [k v & more :as kvs] kvs]
++     (if kvs
++       (recur (assoc-some m k v) more)
++       m))))
++
++(defmacro update-in*
++  "Like (update-in m ks f args*) for a literal path, without allocating."
++  [m [k & ks] f & args]
++  (let [msym (gensym "m")
++        ksym (gensym "k")]
++    `(let [~msym ~m
++           ~ksym ~k]
++       (assoc ~msym ~ksym
++              ~(if ks
++                 `(update-in* (get ~msym ~ksym) ~ks ~f ~@args)
++                 `(~f (get ~msym ~ksym) ~@args))))))
++
++(defn conj-to
++  "Like (update m k conj v), with an arity that swap! can call directly."
++  [m k v]
++  (assoc m k (conj (get m k) v)))
++
++(defmacro swap-in!
++  "Like (swap! a update-in ks f args*) for a literal path. Passes a single
++  function to swap!, which the varargs arity of swap! and update-in does not."
++  [a ks f & args]
++  `(swap! ~a (fn [m#] (update-in* m# ~ks ~f ~@args))))
++
++(defn mapcat-vec
++  "Like (into [] (mapcat f) coll). Conjoining persistently is cheaper than a
++  transient vector when, as for analyzed expressions, there are few results."
++  [f coll]
++  (reduce (fn [acc x]
++            (reduce conj acc (f x)))
++          []
++          coll))
+ 
+ (defn assoc-new
+   "Associates a key with a value in a map if the previous value is missing or
+@@ -734,27 +833,37 @@
+           (some #(identical? linter (:k %)) (:children linters))
+           (some #(identical? linter %) ignore)))))
+ 
+-(let [not-found (Object.)]
++(let [null (Object.)
++      mask (fn [x] (if (nil? x) null x))
++      unmask (fn [x] (if (identical? null x) nil x))]
+   (defn memoize'
+     "A more efficient version of `clojure.core/memoize` that is only restricted to
+-  1- and 2-arity functions."
++  1- and 2-arity functions. Arguments are looked up by Java equality, which for
++  strings and regexes, what it is used with, is the same as `=`."
+     [f]
+-    (let [mem (atom {})]
++    (let [mem (ConcurrentHashMap.)
++          mem2 (ConcurrentHashMap.)]
+       (fn
+         ([arg]
+-         (let [val (get @mem arg not-found)]
+-           (if (identical? val not-found)
++         (let [k (mask arg)
++               val (.get mem k)]
++           (if (nil? val)
+              (let [ret (f arg)]
+-               (swap! mem assoc arg ret)
++               (.put mem k (mask ret))
+                ret)
+-             val)))
++             (unmask val))))
+         ([arg1 arg2]
+-         (let [val (get (get @mem arg1) arg2 not-found)]
+-           (if (identical? val not-found)
++         (let [k1 (mask arg1)
++               k2 (mask arg2)
++               ^ConcurrentHashMap m (or (.get mem2 k1)
++                                        (do (.putIfAbsent mem2 k1 (ConcurrentHashMap.))
++                                            (.get mem2 k1)))
++               val (.get m k2)]
++           (if (nil? val)
+              (let [ret (f arg1 arg2)]
+-               (swap! mem update arg1 assoc arg2 ret)
++               (.put m k2 (mask ret))
+                ret)
+-             val)))))))
++             (unmask val))))))))
+ 
+ ;;;; Scratch
+ 
+diff --git a/test/clj_kondo/config_in_ns_test.clj b/test/clj_kondo/config_in_ns_test.clj
+index 9a376c6be3a973ed63eefd5f28ce66b8d573e1ce..96ac61b5c2f0c85454d6f214b995042704db88ab 100644
+--- a/test/clj_kondo/config_in_ns_test.clj
++++ b/test/clj_kondo/config_in_ns_test.clj
+@@ -1,6 +1,7 @@
+ (ns clj-kondo.config-in-ns-test
+   (:require
+-   [clj-kondo.test-utils :refer [assert-submaps assert-submaps2 lint!]]
++   [clj-kondo.core :as clj-kondo]
++   [clj-kondo.test-utils :as test-utils :refer [assert-submaps assert-submaps2 lint!]]
+    [clojure.java.io :as io]
+    [clojure.test :as t :refer [deftest is testing]]))
+ 
+@@ -40,3 +41,26 @@
+        (lint! (io/file "corpus" "config_in_ns" "my_custom_ns.clj")
+               '{:ns-groups [{:filename-pattern ".*config_in_ns.*" :name mine}]
+                 :config-in-ns {mine {:linters {:unused-private-var {:level :off}}}}}))))
++
++(deftest user-namespace-config-test
++  (testing "what is linted in the user namespace doesn't depend on the other files, which all start in it"
++    (let [dir (io/file (System/getProperty "java.io.tmpdir") "user-namespace-config-test")
++          user (io/file dir "dev" "user.clj")
++          util (io/file dir "src" "b_util.clj")
++          lint (fn [files parallel?]
++                 (map (juxt :type (comp #(.getName (io/file %)) :filename))
++                      (:findings (clj-kondo/run! {:lint (mapv str files)
++                                                  :cache false
++                                                  :parallel parallel?
++                                                  :config '{:ns-groups [{:filename-pattern ".*_util\\.clj$" :name util-group}]
++                                                            :linters {:unused-excluded-var {:level :warning}}
++                                                            :config-in-ns {util-group {:linters {:discouraged-namespace {a.service {}}}}}}}))))]
++      (test-utils/remove-dir dir)
++      (io/make-parents user)
++      (io/make-parents util)
++      (spit user "(ns user (:refer-clojure :exclude [map]) (:require [a.service :as a])) (a/f)")
++      (spit util "(ns b-util (:require [a.service :as a])) (a/f)")
++      (doseq [files [[user util] [util user]]
++              parallel? [false true]]
++        (is (= #{[:discouraged-namespace "b_util.clj"] [:unused-excluded-var "user.clj"]}
++               (set (lint files parallel?))))))))
+diff --git a/test/clj_kondo/impl/cache_test.clj b/test/clj_kondo/impl/cache_test.clj
+index f7690549c02ea409ce8a67f8a54885ed7b7b5fec..6561c04a656a20a2e5151b172c0b6e81e0a409d0 100644
+--- a/test/clj_kondo/impl/cache_test.clj
++++ b/test/clj_kondo/impl/cache_test.clj
+@@ -1,5 +1,6 @@
+ (ns clj-kondo.impl.cache-test
+   (:require
++   [clj-kondo.core :as clj-kondo]
+    [clj-kondo.impl.cache :as cache]
+    [clj-kondo.impl.core :as core-impl]
+    [clj-kondo.test-utils :refer [lint! make-dirs remove-dir assert-submaps]]
+@@ -9,6 +10,22 @@
+ 
+ (def cache-version core-impl/cache-version)
+ 
++(deftest java-without-cache-test
++  (testing "without a cache, java classes are not written to the working directory"
++    (let [source-dir (io/file (System/getProperty "java.io.tmpdir") "java-without-cache-test")
++          relative-file (io/file "java" "foo.WithoutCache.transit.json")]
++      (remove-dir source-dir)
++      (make-dirs source-dir)
++      (spit (io/file source-dir "WithoutCache.java")
++            "package foo; public class WithoutCache { public static int bar(int a) { return a; } }")
++      (let [{:keys [analysis]} (clj-kondo/run! {:lint [(str source-dir)]
++                                                :cache false
++                                                :config {:analysis {:java-class-definitions true
++                                                                    :java-member-definitions true}}})]
++        (is (seq (:java-member-definitions analysis)))
++        (is (not (.exists relative-file)))
++        (io/delete-file relative-file true)))))
++
+ (deftest cache-test
+   (testing "arity checks work in all languages"
+     (doseq [lang [:clj :cljs :cljc]]
+diff --git a/test/clj_kondo/main_test.clj b/test/clj_kondo/main_test.clj
+index 133a014bef192c44da17abb756812992c451d956..d065b1ac3e77cd332412bb4b5728e47084c19075 100644
+--- a/test/clj_kondo/main_test.clj
++++ b/test/clj_kondo/main_test.clj
+@@ -2949,6 +2949,30 @@ foo"))))
+                                       {:output {:canonical-paths true}}))))]
+       (is (= (.getPath f) (.getAbsolutePath f))))))
+ 
++(deftest import-vars-from-cache-across-extensions-test
++  (let [cache-dir (.toFile (java.nio.file.Files/createTempDirectory
++                            "clj-kondo-import-vars"
++                            (into-array java.nio.file.attribute.FileAttribute [])))
++        cache! (fn [code lang]
++                 (lint! code "--lang" lang "--cache" "true"
++                        "--cache-dir" (.getPath cache-dir)))
++        consumer "(ns consumer (:require [app.api])) (app.api/foo 1)"
++        lint-consumer (fn []
++                        (map :message (cache! consumer "clj")))]
++    (doseq [[impl-lang api-lang api]
++            [["cljc" "clj" "(import-vars [app.core foo])"]
++             ["clj" "cljc" "#?(:clj (import-vars [app.core foo]))"]
++             ["clj" "cljc" "#?(:clj (import-vars [app.core foo])
++                                :cljs (import-vars [app.js bar]))"]]]
++      (testing (str impl-lang " namespace imported by a " api-lang " one: " api)
++        (run! #(.delete ^java.io.File %) (reverse (file-seq cache-dir)))
++        (cache! "(ns app.core) (defn foo [])" impl-lang)
++        (cache! (str "(ns app.api (:require [potemkin :refer [import-vars]]))" api)
++                api-lang)
++        (is (= ["app.core/foo is called with 1 arg but expects 0"]
++               (lint-consumer)))))
++    (run! #(.delete ^java.io.File %) (reverse (file-seq cache-dir)))))
++
+ (deftest import-vars-test
+   (assert-submaps
+    '({:file "corpus/import_vars.clj",
+diff --git a/test/clj_kondo/on_analysis_test.clj b/test/clj_kondo/on_analysis_test.clj
+new file mode 100644
+index 0000000000000000000000000000000000000000..11dde68e7245269054999966f10c9713dcc3bb1a
+--- /dev/null
++++ b/test/clj_kondo/on_analysis_test.clj
+@@ -0,0 +1,68 @@
++(ns clj-kondo.on-analysis-test
++  (:require
++   [babashka.fs :as fs]
++   [clj-kondo.core :as clj-kondo]
++   [clojure.java.io :as io]
++   [clojure.string :as str]
++   [clojure.test :refer [deftest is testing]]))
++
++(def config
++  {:analysis {:locals true
++              :keywords true
++              :java-class-usages true
++              :java-class-definitions true
++              :java-member-definitions true}})
++
++(defn run [paths parallel on-analysis]
++  (:analysis (clj-kondo/run! {:lint paths
++                              :parallel parallel
++                              :cache false
++                              :config config
++                              :on-analysis on-analysis})))
++
++(defn comparable
++  "Analysis per file and bucket, without the ids of locals."
++  [analysis]
++  (into {}
++        (for [[bucket elements] analysis
++              [filename elements] (group-by :filename elements)]
++          [[bucket filename] (map #(dissoc % :id) elements)])))
++
++(defn by-file [analysis]
++  (reduce-kv (fn [m bucket elements]
++               (reduce (fn [m element]
++                         (update-in m [(:filename element) bucket] (fnil conj []) element))
++                       m
++                       elements))
++             {}
++             analysis))
++
++(defn run-handing-over [paths]
++  (let [analyzing (atom [])
++        linting (atom [])
++        analysis (run paths true
++                      (fn [phase idx analysis]
++                        (case phase
++                          :analyzing (swap! analyzing conj analysis)
++                          :linting (swap! linting conj [idx analysis]))))
++        ;; what was handed over later about a file replaces what was said before
++        files (apply merge (map by-file @analyzing))
++        chunks (concat (vals files) (map second (sort-by first @linting)))]
++    (merge-with into analysis (reduce (partial merge-with into) {} chunks))))
++
++(deftest on-analysis-test
++  (fs/with-temp-dir [dir {}]
++    (let [spit! (fn [n s]
++                  (let [f (io/file (str dir) n)]
++                    (spit f s)
++                    (str f)))
++          files [(spit! "a.clj" "(ns a (:require [b])) (defn f [x] (b/g x :k)) (String/valueOf 1)")
++                 (spit! "b.clj" "(ns b) (defn g [x y] (let [z y] [x z]))")
++                 ;; shares its namespace with b.clj, so both are analyzed again
++                 (spit! "b2.clj" "(ns b) (defn h [q] (g q q))")
++                 (spit! "c.clj" "(ns c (:require [a])) (a/f 1) (a/f)")
++                 (spit! "J.java" "public class J { public int x; public void f() {} }")]
++          paths [(str/join (System/getProperty "path.separator") files)]]
++      (testing "handing over gives the same analysis as returning it"
++        (is (= (comparable (run paths false nil))
++               (comparable (run-handing-over paths))))))))
+diff --git a/test/clj_kondo/prune_call_expr_test.clj b/test/clj_kondo/prune_call_expr_test.clj
+new file mode 100644
+index 0000000000000000000000000000000000000000..c4b7deb150d84d2de35a549ddbf725d436abc670
+--- /dev/null
++++ b/test/clj_kondo/prune_call_expr_test.clj
+@@ -0,0 +1,20 @@
++(ns clj-kondo.prune-call-expr-test
++  (:require
++   [clj-kondo.impl.parser :as parser]
++   [clj-kondo.impl.utils :as utils]
++   [clojure.test :refer [deftest is testing]]))
++
++(defn- prune [s call-name]
++  (utils/prune-call-expr (first (:children (parser/parse-string s))) call-name))
++
++(deftest prune-call-expr-test
++  (testing "of most calls only the first child is kept"
++    (let [expr (prune "(foo (bar 1) 2)" 'foo)]
++      (is (= ["foo"] (map str (:children expr))))
++      (is (= 1 (:row (meta expr))))))
++  (testing "of calls whose arguments are linted the direct children are kept"
++    (let [[_ condition then else] (:children (prune "(if x (bar 1) [y z])" 'if))]
++      (is (= 'x (:value condition)))
++      (is (empty? (:children then)))
++      (is (not (utils/constant? else)))
++      (is (= 2 (count (:children else)))))))
