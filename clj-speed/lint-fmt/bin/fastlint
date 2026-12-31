@@ -1,9 +1,32 @@
-#!/bin/sh
+#!/bin/zsh -f
 # fastlint [extra args]: kondo-inc from the repository root. Only changed files and the
 # files that depend on them are analysed again.
 # Arguments come from `git config fastlint.args`; copy them from the project's lint command
 # so both report the same findings.
-cd "$(git rev-parse --show-toplevel)" || exit 1
+zmodload zsh/datetime 2>/dev/null || true
+root=$(git rev-parse --show-toplevel) || exit 1
+cd "$root" || exit 1
 args=$(git config --get fastlint.args || echo "--lint src --lint test --parallel")
-set -f # the config value is split into words, never glob-expanded
-exec "$HOME/.local/bin/kondo-inc" $args "$@"
+t0=${EPOCHREALTIME:-0}
+"$HOME/.local/bin/kondo-inc" ${=args} "$@"
+rc=$?
+t1=${EPOCHREALTIME:-0}
+typeset -i dur_ms=0
+if [ "$t0" != "0" ] && [ "$t1" != "0" ]; then
+  (( dur_ms = (t1 - t0) * 1000 ))
+  (( dur_ms < 0 )) && dur_ms=0
+fi
+log=${CLJ_SPEED_LOG:-$HOME/.cache/clj-speed/starts.jsonl}
+if [ -d "${log:h}" ] || mkdir -p "${log:h}" 2>/dev/null; then
+  TZ=UTC strftime -s ts '%Y-%m-%dT%H:%M:%SZ' "${EPOCHSECONDS:-0}" 2>/dev/null || ts=""
+  esc_root=${${root//\\/\\\\}//\"/\\\"}
+  ok=true
+  reason=""
+  if [ "$rc" -ne 0 ] && [ "$rc" -ne 2 ] && [ "$rc" -ne 3 ]; then
+    ok=false
+    reason="exit_${rc}"
+  fi
+  printf '{"ts":"%s","tool":"fastlint","worktree":"%s","duration_ms":%d,"ok":%s,"fast_path":true,"mode":"incremental","exit_code":%d,"reason":"%s"}\n' \
+    "$ts" "$esc_root" "$dur_ms" "$ok" "$rc" "$reason" >> "$log" 2>/dev/null || true
+fi
+exit "$rc"

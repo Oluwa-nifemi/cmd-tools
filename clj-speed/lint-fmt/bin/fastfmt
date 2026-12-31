@@ -1,10 +1,37 @@
-#!/bin/sh
+#!/bin/zsh -f
 # fastfmt [check|fix] [extra args]: cljfmt-fast from the repository root.
 # Folders come from `git config fastfmt.paths` (default "src test"); set them to whatever
 # `lein cljfmt` formats in that project. .cljfmt.edn is picked up as stock cljfmt does.
-cd "$(git rev-parse --show-toplevel)" || exit 1
+zmodload zsh/datetime 2>/dev/null || true
+root=$(git rev-parse --show-toplevel) || exit 1
+cd "$root" || exit 1
 cmd=check
-[ $# -gt 0 ] && { cmd=$1; shift; }
+if [ $# -gt 0 ]; then
+  cmd=$1
+  shift
+fi
 paths=$(git config --get fastfmt.paths || echo "src test")
-set -f # the config value is split into words, never glob-expanded
-exec "$HOME/.local/bin/cljfmt-fast" "$cmd" $paths "$@"
+t0=${EPOCHREALTIME:-0}
+"$HOME/.local/bin/cljfmt-fast" "$cmd" ${=paths} "$@"
+rc=$?
+t1=${EPOCHREALTIME:-0}
+typeset -i dur_ms=0
+if [ "$t0" != "0" ] && [ "$t1" != "0" ]; then
+  (( dur_ms = (t1 - t0) * 1000 ))
+  (( dur_ms < 0 )) && dur_ms=0
+fi
+log=${CLJ_SPEED_LOG:-$HOME/.cache/clj-speed/starts.jsonl}
+if [ -d "${log:h}" ] || mkdir -p "${log:h}" 2>/dev/null; then
+  TZ=UTC strftime -s ts '%Y-%m-%dT%H:%M:%SZ' "${EPOCHSECONDS:-0}" 2>/dev/null || ts=""
+  esc_root=${${root//\\/\\\\}//\"/\\\"}
+  esc_cmd=${${cmd//\\/\\\\}//\"/\\\"}
+  ok=true
+  reason=""
+  if [ "$rc" -ne 0 ] && [ "$rc" -ne 1 ]; then
+    ok=false
+    reason="exit_${rc}"
+  fi
+  printf '{"ts":"%s","tool":"fastfmt","worktree":"%s","duration_ms":%d,"ok":%s,"fast_path":true,"mode":"%s","exit_code":%d,"reason":"%s"}\n' \
+    "$ts" "$esc_root" "$dur_ms" "$ok" "$esc_cmd" "$rc" "$reason" >> "$log" 2>/dev/null || true
+fi
+exit "$rc"

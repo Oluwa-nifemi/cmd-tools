@@ -17,9 +17,12 @@ HOME = Path.home()
 STARTS_LOG = Path(os.environ.get("CLJ_SPEED_LOG", HOME / ".cache/clj-speed/starts.jsonl"))
 LSP_DIR = HOME / ".local/clojure-lsp-fast"
 FASTLEIN_DIR = HOME / ".local/share/fastlein"
+LOCAL_BIN = HOME / ".local/bin"
 FASTLEIN_CACHE = Path(os.environ.get("FASTLEIN_CACHE", HOME / ".cache/fastlein"))
 LSP_CACHE = HOME / ".cache/clojure-lsp"
 REPL_CACHE = HOME / ".cache/zed-clojure-repl"
+KONDO_INC_CACHE = HOME / ".cache/kondo-inc"
+ARDOQ_API_ROOT = HOME / "Documents/work/ardoq-api"
 ZED_SETTINGS = HOME / ".config/zed/settings.json"
 ZED_BIN = Path("/Applications/Zed Clojure.app/Contents/MacOS/zed")
 
@@ -139,10 +142,13 @@ def check_fastlein_cache(issues: list[str]) -> dict:
     fastlein_mb = dir_mb(FASTLEIN_CACHE)
     lsp_mb = dir_mb(LSP_CACHE)
     repl_mb = dir_mb(REPL_CACHE)
+    kondo_mb = dir_mb(KONDO_INC_CACHE)
     if fastlein_mb > 18000:
         issues.append(f"fastlein cache is large: {fastlein_mb:.0f} MB")
     if lsp_mb > 4000:
         issues.append(f"clojure-lsp cache is large: {lsp_mb:.0f} MB")
+    if kondo_mb > 2000:
+        issues.append(f"kondo-inc cache is large: {kondo_mb:.0f} MB")
 
     return {
         "full_images": full_images,
@@ -153,7 +159,62 @@ def check_fastlein_cache(issues: list[str]) -> dict:
             "fastlein": round(fastlein_mb),
             "clojure_lsp": round(lsp_mb),
             "zed_repl": round(repl_mb),
+            "kondo_inc": round(kondo_mb),
         },
+    }
+
+
+def check_lint_fmt(issues: list[str]) -> dict:
+    bins = {name: (LOCAL_BIN / name).exists() and os.access(LOCAL_BIN / name, os.X_OK) for name in ("fastfmt", "fastlint", "cljfmt-fast", "kondo-inc")}
+    for name, ok in bins.items():
+        if not ok:
+            issues.append(f"Missing or non-executable {LOCAL_BIN / name}")
+
+    cljfmt_ver = None
+    kondo_ver = None
+    if bins["cljfmt-fast"]:
+        res = subprocess.run([str(LOCAL_BIN / "cljfmt-fast"), "--version"], capture_output=True, text=True, timeout=10)
+        m = re.search(r"cljfmt\s+([0-9][^\s]*)", res.stdout)
+        if m:
+            cljfmt_ver = m.group(1)
+    if bins["kondo-inc"]:
+        res = subprocess.run([str(LOCAL_BIN / "kondo-inc"), "--version"], capture_output=True, text=True, timeout=10)
+        m = re.search(r"clj-kondo\s+v?([0-9][^\s]*)", res.stdout)
+        if m:
+            kondo_ver = m.group(1)
+
+    proj_cljfmt = None
+    proj_kondo = None
+    proj_file = ARDOQ_API_ROOT / "project.clj"
+    if proj_file.exists():
+        text = proj_file.read_text(errors="replace")
+        m1 = re.search(r'lein-cljfmt\s+"([^"]+)"', text)
+        if m1:
+            proj_cljfmt = m1.group(1)
+        m2 = re.search(r'lein-clj-kondo\s+"([^"]+)"', text)
+        if m2:
+            proj_kondo = m2.group(1)
+        if cljfmt_ver and proj_cljfmt and cljfmt_ver != proj_cljfmt:
+            issues.append(f"cljfmt version drift: fastfmt is {cljfmt_ver} but ardoq-api/project.clj uses {proj_cljfmt}")
+        if kondo_ver and proj_kondo and kondo_ver != proj_kondo:
+            issues.append(f"clj-kondo version drift: fastlint is {kondo_ver} but ardoq-api/project.clj uses {proj_kondo}")
+
+    git_cfg = {}
+    if ARDOQ_API_ROOT.exists():
+        for key in ("fastfmt.paths", "fastlint.args"):
+            res = subprocess.run(["git", "-C", str(ARDOQ_API_ROOT), "config", "--get", key], capture_output=True, text=True, timeout=5)
+            val = res.stdout.strip() if res.returncode == 0 else ""
+            git_cfg[key] = bool(val)
+            if not val:
+                issues.append(f"git config {key} is not set in {ARDOQ_API_ROOT}")
+
+    return {
+        "bins": bins,
+        "cljfmt_version": cljfmt_ver,
+        "project_cljfmt_version": proj_cljfmt,
+        "kondo_version": kondo_ver,
+        "project_kondo_version": proj_kondo,
+        "git_config": git_cfg,
     }
 
 
@@ -162,6 +223,8 @@ def analyze_starts_log(days: int, issues: list[str]) -> dict:
     repl_rows = []
     lsp_rows = []
     repair_rows = []
+    fastfmt_rows = []
+    fastlint_rows = []
 
     if STARTS_LOG.exists():
         for line in STARTS_LOG.read_text(errors="replace").splitlines():
@@ -182,12 +245,20 @@ def analyze_starts_log(days: int, issues: list[str]) -> dict:
                 lsp_rows.append(rec)
             elif tool == "lsp-repair":
                 repair_rows.append(rec)
+            elif tool == "fastfmt":
+                fastfmt_rows.append(rec)
+            elif tool == "fastlint":
+                fastlint_rows.append(rec)
 
     repl_durs = [r["duration_ms"] for r in repl_rows if r.get("ok") and isinstance(r.get("duration_ms"), (int, float))]
     repl_fails = [r for r in repl_rows if not r.get("ok")]
     repl_slow_fallbacks = [r for r in repl_rows if r.get("ok") and not r.get("fast_path")]
     lsp_fallbacks = [r for r in lsp_rows if not r.get("fast_path")]
     repair_fails = [r for r in repair_rows if not r.get("ok")]
+    fastfmt_durs = [r["duration_ms"] for r in fastfmt_rows if r.get("ok") and isinstance(r.get("duration_ms"), (int, float))]
+    fastfmt_fails = [r for r in fastfmt_rows if not r.get("ok")]
+    fastlint_durs = [r["duration_ms"] for r in fastlint_rows if r.get("ok") and isinstance(r.get("duration_ms"), (int, float))]
+    fastlint_fails = [r for r in fastlint_rows if not r.get("ok")]
 
     if repl_fails:
         issues.append(f"{len(repl_fails)} failed REPL start(s) in last {days}d (last: {repl_fails[-1].get('reason')})")
@@ -199,6 +270,14 @@ def analyze_starts_log(days: int, issues: list[str]) -> dict:
         issues.append(f"{len(lsp_fallbacks)} non-AOT LSP start(s) in last {days}d (last: {lsp_fallbacks[-1].get('reason')})")
     if repair_fails:
         issues.append(f"{len(repair_fails)} failed LSP auto-repair(s) in last {days}d (last: {repair_fails[-1].get('detail')})")
+    if fastfmt_fails:
+        issues.append(f"{len(fastfmt_fails)} fastfmt tool error(s) in last {days}d (last: {fastfmt_fails[-1].get('reason')})")
+    if fastfmt_durs and statistics.median(fastfmt_durs) > 2000:
+        issues.append(f"fastfmt median time is elevated: {statistics.median(fastfmt_durs):.0f}ms")
+    if fastlint_fails:
+        issues.append(f"{len(fastlint_fails)} fastlint tool error(s) in last {days}d (last: {fastlint_fails[-1].get('reason')})")
+    if fastlint_durs and statistics.median(fastlint_durs) > 5000:
+        issues.append(f"fastlint median time is elevated: {statistics.median(fastlint_durs)/1000:.1f}s")
 
     return {
         "repl": {
@@ -215,6 +294,20 @@ def analyze_starts_log(days: int, issues: list[str]) -> dict:
             "local_db_hits": sum(1 for r in lsp_rows if r.get("local_db")),
             "repairs": len(repair_rows),
             "repair_failures": len(repair_fails),
+        },
+        "fastfmt": {
+            "count": len(fastfmt_rows),
+            "ok": sum(1 for r in fastfmt_rows if r.get("ok")),
+            "median_ms": round(statistics.median(fastfmt_durs)) if fastfmt_durs else None,
+            "p90_ms": round(pct(fastfmt_durs, 90)) if fastfmt_durs else None,
+            "max_ms": round(max(fastfmt_durs)) if fastfmt_durs else None,
+        },
+        "fastlint": {
+            "count": len(fastlint_rows),
+            "ok": sum(1 for r in fastlint_rows if r.get("ok")),
+            "median_ms": round(statistics.median(fastlint_durs)) if fastlint_durs else None,
+            "p90_ms": round(pct(fastlint_durs, 90)) if fastlint_durs else None,
+            "max_ms": round(max(fastlint_durs)) if fastlint_durs else None,
         },
     }
 
@@ -283,11 +376,27 @@ def run_smoke_checks(issues: list[str]) -> dict:
     if res2.returncode != 0:
         issues.append(f"fastlein :status failed (rc={res2.returncode})")
 
+    for label, binary in (("cljfmt_fast", "cljfmt-fast"), ("kondo_inc", "kondo-inc")):
+        t0 = time.monotonic()
+        res_b = subprocess.run(
+            [str(LOCAL_BIN / binary), "--version"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        ms = round((time.monotonic() - t0) * 1000)
+        results[f"{label}_ms"] = ms
+        results[f"{label}_ok"] = res_b.returncode == 0
+        if res_b.returncode != 0:
+            issues.append(f"{binary} --version failed (rc={res_b.returncode})")
+        elif ms > 1000:
+            issues.append(f"{binary} --version took {ms}ms (expected <1000ms)")
+
     return results
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Health check for clojure-lsp-fast and fastlein REPL")
+    parser = argparse.ArgumentParser(description="Health check for clojure-lsp-fast, fastlein REPL, fastfmt, and fastlint")
     parser.add_argument("--days", type=int, default=7, help="Lookback window in days (default: 7)")
     parser.add_argument("--smoke", action="store_true", help="Run timed smoke checks")
     parser.add_argument("--json", action="store_true", help="Output JSON")
@@ -297,6 +406,7 @@ def main() -> int:
     report = {
         "status": "ok",
         "install": check_zed_and_install(issues),
+        "lint_fmt": check_lint_fmt(issues),
         "cache": check_fastlein_cache(issues),
         "starts": analyze_starts_log(args.days, issues),
         "lsp_tmp_logs": analyze_lsp_tmp_logs(args.days, issues),
@@ -311,23 +421,31 @@ def main() -> int:
     else:
         print(f"STATUS: {report['status'].upper()}")
         inst = report["install"]
+        lf = report["lint_fmt"]
         print(
             f"INSTALL: zed_lsp={inst['zed_lsp_wired']} zed_startrepl={inst['zed_uses_startrepl']} "
-            f"lsp_aot={inst['lsp_aot_ok']} depscan={inst['lsp_depscan']} fastlein_on={inst['fastlein_on']}"
+            f"lsp_aot={inst['lsp_aot_ok']} depscan={inst['lsp_depscan']} fastlein_on={inst['fastlein_on']} "
+            f"fastfmt={lf['cljfmt_version']} fastlint={lf['kondo_version']}"
         )
         c = report["cache"]
         d = c["disk_mb"]
         print(
             f"CACHE: full_images={c['full_images']} delta_images={c['delta_images']} "
-            f"failed={len(c['failed_images'])} disk_mb=(fastlein:{d['fastlein']}, lsp:{d['clojure_lsp']}, repl:{d['zed_repl']})"
+            f"failed={len(c['failed_images'])} disk_mb=(fastlein:{d['fastlein']}, lsp:{d['clojure_lsp']}, repl:{d['zed_repl']}, kondo_inc:{d['kondo_inc']})"
         )
         s = report["starts"]
         r = s["repl"]
         l = s["lsp"]
+        ff = s["fastfmt"]
+        fl = s["fastlint"]
         print(
             f"STARTS ({args.days}d): repl={r['ok']}/{r['count']} ok (fast={r['fast_path']}, "
             f"med={r['median_ms']}ms, p90={r['p90_ms']}ms, max={r['max_ms']}ms) | "
             f"lsp={l['count']} (aot={l['aot_hits']}, local_db={l['local_db_hits']}, repairs={l['repairs']})"
+        )
+        print(
+            f"LINT/FMT ({args.days}d): fastfmt={ff['ok']}/{ff['count']} ok (med={ff['median_ms']}ms, p90={ff['p90_ms']}ms, max={ff['max_ms']}ms) | "
+            f"fastlint={fl['ok']}/{fl['count']} ok (med={fl['median_ms']}ms, p90={fl['p90_ms']}ms, max={fl['max_ms']}ms)"
         )
         t = report["lsp_tmp_logs"]
         print(
@@ -336,7 +454,11 @@ def main() -> int:
         )
         if "smoke" in report:
             sm = report["smoke"]
-            print(f"SMOKE: lsp_version={sm['lsp_version_ms']}ms (ok={sm['lsp_version_ok']}) fastlein_status={sm['fastlein_status_ms']}ms")
+            print(
+                f"SMOKE: lsp_version={sm['lsp_version_ms']}ms (ok={sm['lsp_version_ok']}) "
+                f"fastlein_status={sm['fastlein_status_ms']}ms "
+                f"cljfmt_fast={sm['cljfmt_fast_ms']}ms kondo_inc={sm['kondo_inc_ms']}ms"
+            )
         if issues:
             print("ISSUES:")
             for item in issues:
