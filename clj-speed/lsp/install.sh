@@ -93,10 +93,11 @@ fi
 cp "$JH/release" "$D/clojure-lsp.jdk.new" 2>/dev/null || : > "$D/clojure-lsp.jdk.new"; put "$D/clojure-lsp.jdk.new" "$D/clojure-lsp.jdk"
 { echo '#!/bin/sh'
   echo '# clojure-lsp launcher: JVM with a JDK AOT cache when it fits this JDK and jar, plain JVM otherwise.'
-  echo '# Starts no other process than java and prints nothing.'
+  echo '# Starts no other process than java (except detached auto-repair on JDK/AOT mismatch) and prints nothing.'
   echo "D=$(q "$D")"
   echo "JH=$(q "$JH")"
   echo "FLAGS=$(q "$FLAGS")"
+  echo "REPAIR=$(q "$H/auto-repair.sh")"
   cat <<'E'
 J=$D/clojure-lsp-standalone.jar; A=$D/clojure-lsp.aot
 # 2 GB of heap are enough for the first analysis of about 2700 files. Whoever sets the heap in one of these variables decides.
@@ -111,7 +112,9 @@ case " $FLAGS $JAVA_TOOL_OPTIONS $JDK_JAVA_OPTIONS $_JAVA_OPTIONS " in
 esac
 # Nothing to analyze when this project has our cache: a small young generation then saves about 170 MB. A first analysis keeps the larger one.
 # Editors start the server in the project folder; if not, nothing changes.
+LOCAL_DB=false
 if [ -e .lsp/.cache/db.store ]; then
+  LOCAL_DB=true
   case " $FLAGS $JAVA_TOOL_OPTIONS $JDK_JAVA_OPTIONS $_JAVA_OPTIONS " in
     *NewSize*|*-Xmn*|*-XX:+Use*GC*) ;;
     *) HEAP="$HEAP -XX:MaxNewSize=64m" ;;
@@ -120,11 +123,32 @@ if [ -e .lsp/.cache/db.store ]; then
   case "$*" in ""|listen) HEAP="$HEAP -Dclojure-lsp.prefetch=true" ;; esac
 fi
 # only started when there are libraries to analyze
+DEPSCAN=false
 if [ -x "$D/depscan" ] && [ -z "$CLOJURE_LSP_DEPSCAN" ]; then export CLOJURE_LSP_DEPSCAN="$D/depscan"; fi
 if [ "$CLOJURE_LSP_DEPSCAN" = off ]; then unset CLOJURE_LSP_DEPSCAN; fi
+if [ -n "${CLOJURE_LSP_DEPSCAN:-}" ]; then DEPSCAN=true; fi
 content() { C=; while IFS= read -r L || [ -n "$L" ]; do C="$C$L|"; done < "$1"; }
+log_lsp_start() {
+  case "$*" in ""|listen) ;; *) return 0 ;; esac
+  _log="${CLJ_SPEED_LOG:-$HOME/.cache/clj-speed/starts.jsonl}"
+  _dir="${_log%/*}"
+  [ -d "$_dir" ] || mkdir -p "$_dir" 2>/dev/null || return 0
+  _ts="$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo "")"
+  _wt="$(pwd -P 2>/dev/null || pwd)"
+  printf '{"ts":"%s","tool":"lsp","worktree":"%s","ok":true,"fast_path":%s,"mode":"%s","local_db":%s,"depscan":%s,"reason":"%s"}\n' \
+    "$_ts" "$_wt" "$FAST_PATH" "$LSP_MODE" "$LOCAL_DB" "$DEPSCAN" "$LSP_REASON" >> "$_log" 2>/dev/null || true
+}
+trigger_repair() {
+  case "$*" in ""|listen) ;; *) return 0 ;; esac
+  [ -z "${CLOJURE_LSP_NO_AUTO_REPAIR:-}" ] || return 0
+  [ -x "$REPAIR" ] || return 0
+  nohup "$REPAIR" "$D" "$LSP_REASON" </dev/null >/dev/null 2>&1 &
+}
 if [ ! -x "$JH/bin/java" ]; then
   # that JDK is gone, e.g. upgraded by Homebrew: use whatever java there is, without the cache
+  FAST_PATH=false; LSP_MODE=plain-jvm; LSP_REASON=jdk_missing
+  log_lsp_start "$@"
+  trigger_repair "$@"
   if [ -n "$JAVA_HOME" ] && [ -x "$JAVA_HOME/bin/java" ]; then exec "$JAVA_HOME/bin/java" $HEAP -jar "$J" "$@"; fi
   exec java $HEAP -jar "$J" "$@"
 fi
@@ -132,8 +156,17 @@ if [ -s "$A" ] && [ -r "$JH/release" ] && ! [ "$J" -nt "$A" ]; then
   content "$JH/release"; now=$C; content "$D/clojure-lsp.jdk"
   # AOTMode=auto: the JVM checks the cache too, also against the jar, and goes on without it if it does not fit.
   # -Xlog:disable: JVM log lines would go to stdout and corrupt the LSP stream.
-  if [ "$now" = "$C" ]; then exec "$JH/bin/java" $HEAP $FLAGS -Xlog:disable -XX:AOTMode=auto -XX:AOTCache="$A" -jar "$J" "$@"; fi
+  if [ "$now" = "$C" ]; then
+    FAST_PATH=true; LSP_MODE=aot; LSP_REASON=""
+    log_lsp_start "$@"
+    exec "$JH/bin/java" $HEAP $FLAGS -Xlog:disable -XX:AOTMode=auto -XX:AOTCache="$A" -jar "$J" "$@"
+  fi
+  FAST_PATH=false; LSP_MODE=plain-jvm; LSP_REASON=jdk_mismatch
+else
+  FAST_PATH=false; LSP_MODE=plain-jvm; LSP_REASON=aot_missing
 fi
+log_lsp_start "$@"
+trigger_repair "$@"
 exec "$JH/bin/java" $HEAP $FLAGS -Xlog:disable -jar "$J" "$@"
 E
 } > "$D/clojure-lsp.new"

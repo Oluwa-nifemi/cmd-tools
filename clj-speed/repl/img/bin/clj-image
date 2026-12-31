@@ -72,7 +72,7 @@ drop() {            # rename first, so that no start can choose it while it is r
   if in_use "$1.dead"; then mv "$1.dead" "$1"; else rm -rf "$1.dead"; fi
 }
 
-tool_sum() { cat "$TOOL"/java/img/*.java "$TOOL"/java/probe/img/probe/*.java "$TOOL"/java/clojure/lang/*.java "$TOOL"/patched/clojure/lang/*.java "$TOOL"/clj/img/*.clj "$TOOL"/build.sh | cksum; }
+tool_sum() { ( LC_ALL=C; cat "$TOOL"/java/img/*.java "$TOOL"/java/probe/img/probe/*.java "$TOOL"/java/clojure/lang/*.java "$TOOL"/patched/clojure/lang/*.java "$TOOL"/clj/img/*.clj "$TOOL"/build.sh | cksum ); }
 LAYOUT=8      # of an image folder; part of the key
 # Removes images that this version cannot use, whatever the project, and compiled classes of this tool that no image refers to.
 clean_others() {      # $1 = cache

@@ -607,14 +607,17 @@ start_repl() {
 
     set -- $(project_command "$root")
     aot_jar=
+    launch_kind="plain-lein"
     if [ "$*" = "lein repl" ] && [ -x "$REPL_FASTLEIN" ]; then
         set -- "$REPL_FASTLEIN" repl :headless
+        launch_kind="fastlein"
     elif [ "$*" = "lein repl" ]; then
         aot_jar="$(aot_jar_path "$root")"
         if [ -f "$aot_jar" ]; then
             touch "$aot_jar"
             set -- lein update-in :resource-paths conj "\"$aot_jar\"" -- \
                 update-in :java-source-paths empty -- repl
+            launch_kind="lein-aot-jar"
         fi
     fi
     program="$1"
@@ -622,6 +625,7 @@ start_repl() {
     log_path="$(log_path_for "$root")"
     mkdir -p "$(dirname "$log_path")"
     : > "$log_path"
+    launch_ms="$(python3 -c 'import time; print(int(time.time() * 1000))' 2>/dev/null || echo 0)"
 
     echo "starting REPL for $(basename "$root"), 4-40s" >&2
     (
@@ -654,11 +658,14 @@ os.execvpe(
         if [ "$wait_status" -eq 2 ]; then
             echo "runrepl: project failed while starting nREPL in $root" >&2
             print_startup_failure "$log_path"
+            log_repl_start "$root" "$launch_ms" false "$launch_kind" "$log_path" "subprocess_failed"
         elif [ "$wait_status" -eq 3 ]; then
             echo "runrepl: REPL process exited before nREPL started in $root; see $log_path" >&2
             tail -n 12 "$log_path" >&2
+            log_repl_start "$root" "$launch_ms" false "$launch_kind" "$log_path" "exited_early"
         else
             echo "runrepl: timed out waiting for nREPL in $root after ${REPL_START_TIMEOUT}s; see $log_path" >&2
+            log_repl_start "$root" "$launch_ms" false "$launch_kind" "$log_path" "timeout"
         fi
         return 1
     fi
@@ -668,16 +675,98 @@ os.execvpe(
         if grep -q 'Subprocess failed (exit code:' "$log_path" 2>/dev/null; then
             echo "runrepl: project failed while starting nREPL in $root" >&2
             print_startup_failure "$log_path"
+            log_repl_start "$root" "$launch_ms" false "$launch_kind" "$log_path" "subprocess_failed"
         else
             echo "runrepl: nREPL on port $port did not accept an evaluation within ${REPL_EVAL_TIMEOUT}s; see $log_path" >&2
+            log_repl_start "$root" "$launch_ms" false "$launch_kind" "$log_path" "eval_failed"
         fi
         return 1
     fi
 
     register_repl "$root" "$pid" "$port" "$log_path" "$program" "$@"
+    log_repl_start "$root" "$launch_ms" true "$launch_kind" "$log_path" ""
     if [ -n "$aot_jar" ] && [ ! -f "$aot_jar" ]; then
         echo "precompiling libraries in the background; later starts will be faster" >&2
         nohup nice "$SCRIPT_DIR/aot-cache.sh" build "$root" > "$REPL_CACHE_DIR/aot-build.log" 2>&1 < /dev/null &
     fi
     printf '%s\n' "$port"
+}
+
+log_repl_start() {
+    python3 - "${CLJ_SPEED_LOG:-$HOME/.cache/clj-speed/starts.jsonl}" "$@" <<'PY' 2>/dev/null || true
+import datetime
+import json
+import os
+import sys
+import time
+
+out_path, root, launch_ms_s, ok_s, launch_kind, log_path, fail_reason = sys.argv[1:]
+now_ms = int(time.time() * 1000)
+try:
+    launch_ms = int(launch_ms_s)
+except ValueError:
+    launch_ms = 0
+duration_ms = max(0, now_ms - launch_ms) if launch_ms > 0 else 0
+ok = ok_s == "true"
+
+lines = []
+try:
+    with open(log_path, errors="replace") as handle:
+        for idx, line in enumerate(handle):
+            if idx >= 200:
+                break
+            lines.append(line.strip())
+except OSError:
+    pass
+
+fast_path = False
+mode = launch_kind
+reason = fail_reason
+detail = ""
+
+if launch_kind == "fastlein":
+    fallback = next((l for l in lines if l.startswith("fastlein:") and "plain lein" in l), "")
+    clj_img = next((l for l in lines if l.startswith("clj-image:")), "")
+    no_img = next((l for l in lines if l.startswith("leinlaunch:") and ("no image" in l or "without an image" in l)), "")
+    leinlaunch = next((l for l in lines if l.startswith("leinlaunch:")), "")
+    if fallback:
+        fast_path = False
+        mode = "plain-lein-fallback"
+        reason = reason or fallback
+        detail = fallback
+    elif clj_img:
+        fast_path = True
+        mode = "fastlein-image"
+        detail = clj_img
+    elif no_img:
+        fast_path = False
+        mode = "fastlein-no-image"
+        reason = reason or no_img
+        detail = no_img
+    else:
+        fast_path = ok
+        mode = "fastlein"
+        detail = leinlaunch
+elif launch_kind == "lein-aot-jar":
+    fast_path = False
+    reason = reason or "fastlein_not_installed"
+else:
+    fast_path = False
+    reason = reason or "plain_lein"
+
+record = {
+    "ts": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    "tool": "repl",
+    "worktree": root,
+    "duration_ms": duration_ms,
+    "ok": ok,
+    "fast_path": fast_path,
+    "mode": mode,
+    "reason": reason,
+    "detail": detail[:240],
+}
+os.makedirs(os.path.dirname(out_path), exist_ok=True)
+with open(out_path, "a") as handle:
+    handle.write(json.dumps(record, separators=(",", ":")) + "\n")
+PY
 }
