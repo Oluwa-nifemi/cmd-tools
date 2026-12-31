@@ -1,0 +1,9 @@
+#!/bin/sh
+# fastlint [extra args]: kondo-inc from the repository root. Only changed files and the
+# files that depend on them are analysed again.
+# Arguments come from `git config fastlint.args`; copy them from the project's lint command
+# so both report the same findings.
+cd "$(git rev-parse --show-toplevel)" || exit 1
+args=$(git config --get fastlint.args || echo "--lint src --lint test --parallel")
+set -f # the config value is split into words, never glob-expanded
+exec "$HOME/.local/bin/kondo-inc" $args "$@"

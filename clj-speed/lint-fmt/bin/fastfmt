@@ -1,0 +1,10 @@
+#!/bin/sh
+# fastfmt [check|fix] [extra args]: cljfmt-fast from the repository root.
+# Folders come from `git config fastfmt.paths` (default "src test"); set them to whatever
+# `lein cljfmt` formats in that project. .cljfmt.edn is picked up as stock cljfmt does.
+cd "$(git rev-parse --show-toplevel)" || exit 1
+cmd=check
+[ $# -gt 0 ] && { cmd=$1; shift; }
+paths=$(git config --get fastfmt.paths || echo "src test")
+set -f # the config value is split into words, never glob-expanded
+exec "$HOME/.local/bin/cljfmt-fast" "$cmd" $paths "$@"

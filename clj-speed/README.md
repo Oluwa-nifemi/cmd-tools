@@ -1,6 +1,6 @@
 # clj-speed
 
-Fast Clojure REPL startup (`fastlein`, used by `startrepl` in `../repl-tools`) and an Ahead-of-Time (AOT) cached Clojure Language Server Protocol (LSP) server (`clojure-lsp-fast`) for macOS and Linux.
+Fast Clojure REPL startup (`fastlein`, used by `startrepl` in `../repl-tools`) and an Ahead-of-Time (AOT) cached Clojure Language Server Protocol (LSP) server (`clojure-lsp-fast`) for macOS and Linux. Faster format checking and linting (`fastfmt`, `fastlint`) live in [`lint-fmt/`](lint-fmt/README.md).
 
 ## Why Install This?
 
@@ -32,6 +32,15 @@ How: compact on-disk `db.store` instead of ~359 MB `db.transit.json`, cross-work
 Installed binaries live in user-local directories and do not run from this checkout:
 - `~/.local/share/fastlein` (REPL launcher + snapshot tool)
 - `~/.local/clojure-lsp-fast` (LSP launcher, standalone jar, AOT cache, and Rust `depscan` scanner)
+
+### Format and lint (`fastfmt` and `fastlint`)
+
+| Command | Replaces | Before | After |
+|---|---|---|---|
+| `fastfmt` | `lein cljfmt check` | **35 s** | **~0.1–1.5 s** |
+| `fastlint` | `lein clj-kondo` | **32 s** | **~10–15 s** first run, **~0.3–4 s** after typical edits |
+
+These have their own installer and are not part of `setup.sh`: see [`lint-fmt/README.md`](lint-fmt/README.md). CI is unaffected.
 
 ## Prerequisites
 
