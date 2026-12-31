@@ -15,6 +15,8 @@ fastlint
 
 - `cljfmt-fast`: a Rust port of cljfmt 0.16.4. Refuses (exit 3) the few config keys it does not
   implement, `:report` and `:results`.
+  Known difference: with `:align-map-columns? true` (off by default), code where a line ends in a
+  lone backslash (a newline character literal) can be aligned differently from stock.
 - `kondo-inc`: clj-kondo 2026.04.15 with a cache, so only changed files and their dependants are
   analysed again. The first run in a repository is the slow one. It prints fewer progress dots.
 
