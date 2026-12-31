@@ -70,6 +70,7 @@ Configuration is via environment variables:
 |----------|---------|---------|
 | `WT_WORKTREES_DIR` | Base directory for all worktrees | Must be set (via `wt install`) |
 | `WT_LINK_IGNORED` | Space-separated globs to hard-link (or symlink) from main worktree | `CLAUDE.md CLAUDE.local.md .claude .env* .zed` |
+| `WT_AUTO_WARM` | Set to `0` to skip automatic CoW warming on `wt create` | `1` |
 
 ```bash
 # Source it (add to .zshrc)

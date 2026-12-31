@@ -1,0 +1,711 @@
+#!/usr/bin/env python3
+"""wt-warm — Instant APFS Copy-on-Write (CoW) worktree warmer.
+
+Clones heavy build/dependency artifacts from an existing donor worktree into a
+target git worktree using native macOS APFS clonefile(2) (falling back to
+`cp -ca` on macOS or `cp --reflink=auto -a` on Linux).
+
+Works standalone on any git worktree (including T3 Code / Codex worktrees
+created outside `wt`) and integrates with `wt warm` / `wt create`.
+"""
+
+from __future__ import annotations
+
+import argparse
+import ctypes
+import hashlib
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+
+CLONE_NOFOLLOW = 0x0001
+WORKSPACE_PARENTS = ("packages", "apps", "libs", "projects", "services")
+JS_LOCKFILES = ("pnpm-lock.yaml", "bun.lock", "bun.lockb", "package-lock.json", "yarn.lock")
+
+
+@dataclass
+class WorktreeInfo:
+    path: Path
+    branch: str = ""
+    bare: bool = False
+    is_main: bool = False
+
+
+@dataclass
+class WarmStats:
+    cloned: list[str] = field(default_factory=list)
+    skipped: list[str] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)
+    rewritten_files: int = 0
+    retargeted_links: int = 0
+    clone_method: str = ""
+
+
+_LIBC_CLONEFILE = None
+
+
+def _get_clonefile():
+    global _LIBC_CLONEFILE
+    if _LIBC_CLONEFILE is not None:
+        return _LIBC_CLONEFILE
+    if sys.platform != "darwin":
+        _LIBC_CLONEFILE = False
+        return False
+    try:
+        libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+        fn = libc.clonefile
+        fn.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint32]
+        fn.restype = ctypes.c_int
+        _LIBC_CLONEFILE = fn
+    except OSError:
+        _LIBC_CLONEFILE = False
+    return _LIBC_CLONEFILE
+
+
+def cow_clone_dir(src: Path, dst: Path, *, force: bool, dry_run: bool) -> tuple[str, str]:
+    """CoW-clone directory `src` to `dst`.
+
+    Returns (status, method) where status is one of:
+    'cloned', 'would_clone', 'skipped_exists', 'skipped_missing'.
+    """
+    if not src.exists() or src.is_symlink() or not src.is_dir():
+        return ("skipped_missing", "")
+
+    if dst.exists() or dst.is_symlink():
+        if not force:
+            return ("skipped_exists", "")
+        if dry_run:
+            return ("would_clone", "replace")
+        if dst.is_symlink() or dst.is_file():
+            dst.unlink()
+        else:
+            shutil.rmtree(dst)
+
+    if dry_run:
+        method = "clonefile" if _get_clonefile() else ("cp -ca" if sys.platform == "darwin" else "cp --reflink=auto")
+        return ("would_clone", method)
+
+    dst.parent.mkdir(parents=True, exist_ok=True)
+
+    clonefile = _get_clonefile()
+    if clonefile:
+        rc = clonefile(os.fsencode(src), os.fsencode(dst), CLONE_NOFOLLOW)
+        if rc == 0:
+            return ("cloned", "clonefile")
+        if dst.exists() or dst.is_symlink():
+            shutil.rmtree(dst, ignore_errors=True)
+
+    if sys.platform == "darwin":
+        subprocess.run(["cp", "-ca", str(src), str(dst)], check=True)
+        return ("cloned", "cp -ca")
+
+    subprocess.run(["cp", "--reflink=auto", "-a", str(src), str(dst)], check=True)
+    return ("cloned", "cp --reflink=auto")
+
+
+def run_git(cwd: Path, *args: str) -> str:
+    res = subprocess.run(
+        ["git", "-C", str(cwd), *args],
+        capture_output=True,
+        text=True,
+    )
+    if res.returncode != 0:
+        raise RuntimeError(res.stderr.strip() or f"git {' '.join(args)} failed")
+    return res.stdout
+
+
+def resolve_worktree_root(path: Path) -> Path:
+    top = run_git(path, "rev-parse", "--show-toplevel").strip()
+    return Path(top).resolve()
+
+
+def list_worktrees(repo_path: Path) -> list[WorktreeInfo]:
+    out = run_git(repo_path, "worktree", "list", "--porcelain")
+    worktrees: list[WorktreeInfo] = []
+    current: WorktreeInfo | None = None
+
+    for raw_line in out.splitlines():
+        line = raw_line.strip()
+        if not line:
+            if current is not None:
+                worktrees.append(current)
+                current = None
+            continue
+        if line.startswith("worktree "):
+            p = Path(line[len("worktree ") :]).resolve()
+            current = WorktreeInfo(path=p)
+        elif current is not None:
+            if line == "bare":
+                current.bare = True
+            elif line.startswith("branch "):
+                branch = line[len("branch ") :]
+                if branch.startswith("refs/heads/"):
+                    branch = branch[len("refs/heads/") :]
+                current.branch = branch
+
+    if current is not None:
+        worktrees.append(current)
+
+    for wt in worktrees:
+        if not wt.bare:
+            wt.is_main = True
+            break
+
+    return [wt for wt in worktrees if not wt.bare and wt.path.is_dir()]
+
+
+def file_sha256(path: Path) -> str | None:
+    if not path.is_file():
+        return None
+    h = hashlib.sha256()
+    with path.open("rb") as fp:
+        for chunk in iter(lambda: fp.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def discover_python_project_rels(root: Path) -> list[Path]:
+    """Return relative paths (e.g. Path('.'), Path('projects/ai_agents')) containing uv.lock or pyproject.toml."""
+    rels: list[Path] = []
+    if (root / "uv.lock").is_file() or (root / "pyproject.toml").is_file():
+        rels.append(Path("."))
+    for parent in WORKSPACE_PARENTS:
+        parent_dir = root / parent
+        if not parent_dir.is_dir():
+            continue
+        for child in sorted(parent_dir.iterdir()):
+            if not child.is_dir() or child.is_symlink():
+                continue
+            if (child / "uv.lock").is_file() or (child / "pyproject.toml").is_file():
+                rels.append(Path(parent) / child.name)
+    return rels
+
+
+def detect_ecosystems(root: Path) -> dict[str, bool]:
+    has_js = (
+        (root / "pnpm-lock.yaml").is_file()
+        or (root / "nx.json").is_file()
+        or (root / "package.json").is_file()
+    )
+    has_py = len(discover_python_project_rels(root)) > 0
+    has_clj = (root / "project.clj").is_file() or (root / "deps.edn").is_file()
+    return {"js": has_js, "python": has_py, "clojure": has_clj}
+
+
+def find_js_lockfile(root: Path) -> Path | None:
+    for name in JS_LOCKFILES:
+        p = root / name
+        if p.is_file():
+            return p
+    return None
+
+
+def donor_has_artifacts(donor: Path, ecosystems: dict[str, bool], py_rels: list[Path]) -> bool:
+    if ecosystems["js"]:
+        if (donor / "node_modules").is_dir() or (donor / ".nx" / "cache").is_dir():
+            return True
+        pkgs = donor / "packages"
+        if pkgs.is_dir():
+            for child in pkgs.iterdir():
+                if (child / "dist").is_dir() or (child / "node_modules").is_dir():
+                    return True
+    if ecosystems["python"]:
+        for rel in py_rels:
+            if (donor / rel / ".venv").is_dir():
+                return True
+    return False
+
+
+def select_donor(
+    target: Path,
+    worktrees: list[WorktreeInfo],
+    ecosystems: dict[str, bool],
+    py_rels: list[Path],
+) -> tuple[WorktreeInfo | None, str]:
+    candidates = [wt for wt in worktrees if wt.path != target and donor_has_artifacts(wt.path, ecosystems, py_rels)]
+    if not candidates:
+        return (None, "no donor with warmable artifacts")
+
+    target_js_lock = find_js_lockfile(target) if ecosystems["js"] else None
+    target_js_hash = file_sha256(target_js_lock) if target_js_lock else None
+    target_py_hashes = {
+        rel: file_sha256(target / rel / "uv.lock")
+        for rel in py_rels
+        if (target / rel / "uv.lock").is_file()
+    }
+    target_clj_hash = file_sha256(target / "project.clj") if ecosystems["clojure"] else None
+
+    best_wt: WorktreeInfo | None = None
+    best_score: tuple[int, int, int, int] = (-1, -1, -1, -1)
+    best_reason = "main worktree fallback"
+
+    for wt in candidates:
+        lock_matches = 0
+        artifact_count = 0
+
+        if ecosystems["js"]:
+            if (wt.path / "node_modules").is_dir():
+                artifact_count += 2
+            if (wt.path / ".nx" / "cache").is_dir():
+                artifact_count += 1
+            if target_js_lock and target_js_hash:
+                donor_hash = file_sha256(wt.path / target_js_lock.name)
+                if donor_hash == target_js_hash:
+                    lock_matches += 10
+
+        if ecosystems["python"]:
+            for rel in py_rels:
+                if (wt.path / rel / ".venv").is_dir():
+                    artifact_count += 1
+                    t_hash = target_py_hashes.get(rel)
+                    if t_hash and file_sha256(wt.path / rel / "uv.lock") == t_hash:
+                        lock_matches += 1
+
+        if ecosystems["clojure"] and target_clj_hash:
+            if file_sha256(wt.path / "project.clj") == target_clj_hash:
+                lock_matches += 1
+
+        score = (
+            1 if lock_matches > 0 else 0,
+            lock_matches,
+            1 if wt.is_main else 0,
+            artifact_count,
+        )
+        if score > best_score:
+            best_score = score
+            best_wt = wt
+            if lock_matches > 0:
+                best_reason = "main worktree, lockfile match" if wt.is_main else "lockfile match"
+            elif wt.is_main:
+                best_reason = "main worktree fallback"
+            else:
+                best_reason = "artifact donor fallback"
+
+    return (best_wt, best_reason)
+
+
+def atomic_rewrite_bytes(path: Path, old_to_new: list[tuple[bytes, bytes]]) -> bool:
+    """Replace any matching byte patterns in `path` atomically, preserving mode.
+
+    Skips binary files (containing NUL bytes) and files with no matching patterns
+    so CoW extents remain untouched whenever possible.
+    """
+    if path.is_symlink() or not path.is_file():
+        return False
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return False
+    if b"\x00" in data[:8192]:
+        return False
+
+    updated = data
+    for old_b, new_b in old_to_new:
+        if old_b and old_b != new_b and old_b in updated:
+            updated = updated.replace(old_b, new_b)
+
+    if updated == data:
+        return False
+
+    st = path.stat()
+    fd, tmp_name = tempfile.mkstemp(prefix=".wt-warm.", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "wb") as fp:
+            fp.write(updated)
+        os.chmod(tmp_name, st.st_mode & 0o7777)
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+    return True
+
+
+def build_path_replacements(donor: Path, target: Path, donor_raw: Path | None = None) -> list[tuple[bytes, bytes]]:
+    pairs: list[tuple[bytes, bytes]] = []
+    seen: set[bytes] = set()
+
+    def add(old_s: str, new_s: str) -> None:
+        old_b = old_s.encode("utf-8")
+        new_b = new_s.encode("utf-8")
+        if old_b != new_b and old_b not in seen:
+            seen.add(old_b)
+            pairs.append((old_b, new_b))
+
+    add(donor.as_uri(), target.as_uri())
+    add(str(donor), str(target))
+    if donor_raw is not None and donor_raw != donor:
+        add(donor_raw.as_uri(), target.as_uri())
+        add(str(donor_raw), str(target))
+    return pairs
+
+
+def retarget_absolute_symlinks(directory: Path, donor: Path, target: Path, *, max_depth: int = 2) -> int:
+    """Retarget any absolute symlinks under `directory` (up to `max_depth`) that point into `donor`."""
+    donor_prefix = str(donor) + os.sep
+    donor_exact = str(donor)
+    retargeted = 0
+
+    def walk(cur: Path, depth: int) -> None:
+        nonlocal retargeted
+        if depth > max_depth or not cur.is_dir():
+            return
+        try:
+            entries = list(cur.iterdir())
+        except OSError:
+            return
+        for entry in entries:
+            if entry.is_symlink():
+                try:
+                    link_target = os.readlink(entry)
+                except OSError:
+                    continue
+                if link_target == donor_exact:
+                    new_target = str(target)
+                elif link_target.startswith(donor_prefix):
+                    new_target = str(target) + link_target[len(donor_exact) :]
+                else:
+                    continue
+                entry.unlink()
+                os.symlink(new_target, entry)
+                retargeted += 1
+            elif entry.is_dir() and depth < max_depth and entry.name.startswith("@"):
+                walk(entry, depth + 1)
+
+    walk(directory, 1)
+    return retargeted
+
+
+def warm_js(
+    donor: Path,
+    target: Path,
+    replacements: list[tuple[bytes, bytes]],
+    *,
+    force: bool,
+    dry_run: bool,
+    stats: WarmStats,
+) -> None:
+    lockfile = find_js_lockfile(target)
+    if lockfile is not None:
+        t_hash = file_sha256(lockfile)
+        d_hash = file_sha256(donor / lockfile.name)
+        if t_hash and d_hash and t_hash != d_hash:
+            stats.notes.append(f"{lockfile.name} differs from donor (run pnpm install if deps changed)")
+
+    # 1. Root node_modules
+    status, method = cow_clone_dir(donor / "node_modules", target / "node_modules", force=force, dry_run=dry_run)
+    if method and not stats.clone_method:
+        stats.clone_method = method
+    if status == "cloned":
+        if atomic_rewrite_bytes(target / "node_modules" / ".modules.yaml", replacements):
+            stats.rewritten_files += 1
+        stats.retargeted_links += retarget_absolute_symlinks(target / "node_modules", donor, target, max_depth=2)
+    elif status == "skipped_exists":
+        stats.skipped.append("node_modules (exists)")
+
+    # 2. Workspace package/app node_modules
+    ws_nm_cloned = 0
+    ws_nm_skipped = 0
+    for parent in ("packages", "apps", "libs"):
+        donor_parent = donor / parent
+        target_parent = target / parent
+        if not donor_parent.is_dir() or not target_parent.is_dir():
+            continue
+        for pkg in sorted(donor_parent.iterdir()):
+            if not pkg.is_dir() or pkg.is_symlink():
+                continue
+            target_pkg = target_parent / pkg.name
+            if not target_pkg.is_dir():
+                continue
+            s, m = cow_clone_dir(pkg / "node_modules", target_pkg / "node_modules", force=force, dry_run=dry_run)
+            if m and not stats.clone_method:
+                stats.clone_method = m
+            if s in ("cloned", "would_clone"):
+                ws_nm_cloned += 1
+                if s == "cloned":
+                    stats.retargeted_links += retarget_absolute_symlinks(
+                        target_pkg / "node_modules", donor, target, max_depth=2
+                    )
+            elif s == "skipped_exists":
+                ws_nm_skipped += 1
+
+    if status in ("cloned", "would_clone") or ws_nm_cloned > 0:
+        parts = []
+        if status in ("cloned", "would_clone"):
+            parts.append("root")
+        if ws_nm_cloned > 0:
+            parts.append(f"{ws_nm_cloned} workspace dirs")
+        stats.cloned.append(f"node_modules ({' + '.join(parts)})")
+    if ws_nm_skipped > 0:
+        stats.skipped.append(f"{ws_nm_skipped} workspace node_modules (exist)")
+
+    # 3. .nx/cache (never .nx/workspace-data, which holds daemon sockets & locks)
+    nx_status, nx_method = cow_clone_dir(donor / ".nx" / "cache", target / ".nx" / "cache", force=force, dry_run=dry_run)
+    if nx_method and not stats.clone_method:
+        stats.clone_method = nx_method
+    if nx_status in ("cloned", "would_clone"):
+        stats.cloned.append(".nx/cache")
+    elif nx_status == "skipped_exists":
+        stats.skipped.append(".nx/cache (exists)")
+
+    # 4. Prebuilt workspace package dist outputs (e.g. packages/vite/dist, icons/dist, design-tokens/dist)
+    dist_cloned: list[str] = []
+    dist_skipped = 0
+    donor_pkgs = donor / "packages"
+    target_pkgs = target / "packages"
+    if donor_pkgs.is_dir() and target_pkgs.is_dir():
+        for pkg in sorted(donor_pkgs.iterdir()):
+            if not pkg.is_dir() or pkg.is_symlink():
+                continue
+            target_pkg = target_pkgs / pkg.name
+            if not target_pkg.is_dir():
+                continue
+            s, m = cow_clone_dir(pkg / "dist", target_pkg / "dist", force=force, dry_run=dry_run)
+            if m and not stats.clone_method:
+                stats.clone_method = m
+            if s in ("cloned", "would_clone"):
+                dist_cloned.append(pkg.name)
+            elif s == "skipped_exists":
+                dist_skipped += 1
+
+    if dist_cloned:
+        if len(dist_cloned) <= 5:
+            names = ", ".join(f"packages/{n}/dist" for n in dist_cloned)
+            stats.cloned.append(names)
+        else:
+            stats.cloned.append(f"packages/*/dist ({len(dist_cloned)} dirs)")
+    if dist_skipped > 0:
+        stats.skipped.append(f"{dist_skipped} packages/*/dist (exist)")
+
+
+def rewrite_venv_paths(
+    venv_dir: Path,
+    donor: Path,
+    target: Path,
+    replacements: list[tuple[bytes, bytes]],
+) -> tuple[int, int]:
+    """Rewrite donor worktree paths inside a CoW-cloned Python .venv.
+
+    Updates:
+      - .venv/bin/* text scripts (shebangs, activate*, VIRTUAL_ENV) & donor symlinks
+      - .venv/pyvenv.cfg (if it references donor)
+      - .venv/lib/python*/site-packages/*.pth (editable installs)
+      - .venv/lib/python*/site-packages/*.dist-info/direct_url.json (editable URLs)
+      - .venv/lib/python*/site-packages/__editable__*.py and _editable_impl_*.py
+    """
+    rewritten = 0
+    retargeted = 0
+
+    bin_dir = venv_dir / "bin"
+    if bin_dir.is_dir():
+        retargeted += retarget_absolute_symlinks(bin_dir, donor, target, max_depth=1)
+        for entry in bin_dir.iterdir():
+            if entry.is_file() and not entry.is_symlink():
+                if atomic_rewrite_bytes(entry, replacements):
+                    rewritten += 1
+
+    pyvenv_cfg = venv_dir / "pyvenv.cfg"
+    if pyvenv_cfg.is_file():
+        if atomic_rewrite_bytes(pyvenv_cfg, replacements):
+            rewritten += 1
+
+    lib_dir = venv_dir / "lib"
+    if lib_dir.is_dir():
+        for site_packages in lib_dir.glob("python*/site-packages"):
+            if not site_packages.is_dir():
+                continue
+            for pth in site_packages.glob("*.pth"):
+                if atomic_rewrite_bytes(pth, replacements):
+                    rewritten += 1
+            for editable_py in site_packages.glob("__editable__*.py"):
+                if atomic_rewrite_bytes(editable_py, replacements):
+                    rewritten += 1
+            for editable_impl in site_packages.glob("_editable_impl_*.py"):
+                if atomic_rewrite_bytes(editable_impl, replacements):
+                    rewritten += 1
+            for direct_url in site_packages.glob("*.dist-info/direct_url.json"):
+                if atomic_rewrite_bytes(direct_url, replacements):
+                    rewritten += 1
+
+    return (rewritten, retargeted)
+
+
+def warm_python(
+    donor: Path,
+    target: Path,
+    py_rels: list[Path],
+    replacements: list[tuple[bytes, bytes]],
+    *,
+    force: bool,
+    dry_run: bool,
+    stats: WarmStats,
+) -> None:
+    cloned_rels: list[str] = []
+    skipped_rels: list[str] = []
+    mismatched_locks: list[str] = []
+
+    for rel in py_rels:
+        donor_venv = donor / rel / ".venv"
+        target_venv = target / rel / ".venv"
+        if not donor_venv.is_dir():
+            continue
+
+        t_lock = target / rel / "uv.lock"
+        d_lock = donor / rel / "uv.lock"
+        if t_lock.is_file() and d_lock.is_file():
+            if file_sha256(t_lock) != file_sha256(d_lock):
+                label = "uv.lock" if rel == Path(".") else f"{rel}/uv.lock"
+                mismatched_locks.append(label)
+
+        s, m = cow_clone_dir(donor_venv, target_venv, force=force, dry_run=dry_run)
+        if m and not stats.clone_method:
+            stats.clone_method = m
+        label = ".venv" if rel == Path(".") else f"{rel}/.venv"
+        if s == "cloned":
+            rw, rt = rewrite_venv_paths(target_venv, donor, target, replacements)
+            stats.rewritten_files += rw
+            stats.retargeted_links += rt
+            cloned_rels.append(label)
+        elif s == "would_clone":
+            cloned_rels.append(label)
+        elif s == "skipped_exists":
+            skipped_rels.append(label)
+
+    if cloned_rels:
+        if len(cloned_rels) <= 4:
+            stats.cloned.append(", ".join(cloned_rels))
+        else:
+            stats.cloned.append(f".venv ({len(cloned_rels)} envs: {', '.join(cloned_rels[:3])}, ...)")
+    if skipped_rels:
+        if len(skipped_rels) <= 3:
+            stats.skipped.append(f"{', '.join(skipped_rels)} (exist)")
+        else:
+            stats.skipped.append(f"{len(skipped_rels)} .venv dirs (exist)")
+    if mismatched_locks:
+        sample = ", ".join(mismatched_locks[:3])
+        extra = f" (+{len(mismatched_locks) - 3} more)" if len(mismatched_locks) > 3 else ""
+        stats.notes.append(f"uv.lock differs in {sample}{extra} (run uv sync --offline if deps changed)")
+
+
+def parse_args(argv: list[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        prog="wt-warm",
+        description="Instant APFS Copy-on-Write worktree warmer for JS/TS and Python worktrees.",
+    )
+    parser.add_argument(
+        "target",
+        nargs="?",
+        default=".",
+        help="Target worktree directory (defaults to current directory).",
+    )
+    parser.add_argument(
+        "--from",
+        dest="donor",
+        default=None,
+        help="Explicit donor worktree path (auto-detects best matching worktree if omitted).",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Show donor and planned actions without modifying files.",
+    )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Replace existing artifacts in the target worktree instead of skipping them.",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str]) -> int:
+    t0 = time.perf_counter()
+    args = parse_args(argv)
+
+    target_input = Path(args.target)
+    if not target_input.exists():
+        print(f"wt-warm: target directory does not exist: {target_input}", file=sys.stderr)
+        return 1
+
+    try:
+        target = resolve_worktree_root(target_input)
+    except RuntimeError as exc:
+        print(f"wt-warm: {exc}", file=sys.stderr)
+        return 1
+
+    ecosystems = detect_ecosystems(target)
+    py_rels = discover_python_project_rels(target) if ecosystems["python"] else []
+
+    if not ecosystems["js"] and not ecosystems["python"]:
+        elapsed_ms = (time.perf_counter() - t0) * 1000
+        if ecosystems["clojure"]:
+            print(f"wt-warm: clojure repo — skipped (handled by clojure-lsp-fast / fastlein) ({elapsed_ms:.0f}ms)")
+        else:
+            print(f"wt-warm: no JS/TS or Python artifacts to warm in {target} ({elapsed_ms:.0f}ms)")
+        return 0
+
+    donor_raw: Path | None = None
+    if args.donor is not None:
+        donor_input = Path(args.donor)
+        if not donor_input.exists():
+            print(f"wt-warm: donor directory does not exist: {donor_input}", file=sys.stderr)
+            return 1
+        donor_raw = donor_input.absolute()
+        try:
+            donor = resolve_worktree_root(donor_input)
+        except RuntimeError:
+            donor = donor_input.resolve()
+        if donor == target:
+            print(f"wt-warm: donor and target are the same worktree: {target}", file=sys.stderr)
+            return 1
+        donor_reason = "--from"
+    else:
+        worktrees = list_worktrees(target)
+        donor_info, donor_reason = select_donor(target, worktrees, ecosystems, py_rels)
+        if donor_info is None:
+            elapsed_ms = (time.perf_counter() - t0) * 1000
+            print(f"wt-warm: {donor_reason} ({elapsed_ms:.0f}ms)")
+            return 0
+        donor = donor_info.path
+
+    replacements = build_path_replacements(donor, target, donor_raw=donor_raw)
+    stats = WarmStats()
+
+    if ecosystems["js"]:
+        warm_js(donor, target, replacements, force=args.force, dry_run=args.dry_run, stats=stats)
+    if ecosystems["python"]:
+        warm_python(donor, target, py_rels, replacements, force=args.force, dry_run=args.dry_run, stats=stats)
+    if ecosystems["clojure"]:
+        stats.skipped.append("clojure (handled by clojure-lsp-fast / fastlein)")
+
+    elapsed_ms = (time.perf_counter() - t0) * 1000
+    prefix = "wt-warm [dry-run]" if args.dry_run else "wt-warm"
+    method_tag = f" via {stats.clone_method}" if stats.clone_method else ""
+    print(f"{prefix}: {donor} -> {target} ({donor_reason}{method_tag}, {elapsed_ms:.0f}ms)")
+
+    if stats.cloned:
+        label = "would clone" if args.dry_run else "cloned"
+        print(f"  {label}: {', '.join(stats.cloned)}")
+    if stats.rewritten_files > 0 or stats.retargeted_links > 0:
+        parts = []
+        if stats.rewritten_files > 0:
+            parts.append(f"{stats.rewritten_files} file(s) rewritten")
+        if stats.retargeted_links > 0:
+            parts.append(f"{stats.retargeted_links} symlink(s) retargeted")
+        print(f"  paths:  {', '.join(parts)}")
+    if stats.skipped:
+        print(f"  skipped: {', '.join(stats.skipped)}")
+    for note in stats.notes:
+        print(f"  note:   {note}")
+
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

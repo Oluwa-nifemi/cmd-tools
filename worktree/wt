@@ -14,9 +14,12 @@
 #                     (default: "CLAUDE.md CLAUDE.local.md .claude .env*")
 #   WT_POST_CREATE_HOOK optional executable called after setup with the new
 #                     worktree path as its first argument
+#   WT_AUTO_WARM      set to 0 to skip automatic CoW warming on `wt create`
+#                     (default: 1)
 
 : "${WT_WORKTREES_DIR:=__NOT_CONFIGURED__}"
 : "${WT_LINK_IGNORED:=CLAUDE.md CLAUDE.local.md .claude .env* .zed AGENTS.md .agents local .codex/config.toml .python-version}"
+: "${WT_AUTO_WARM:=1}"
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Worktree discovery
@@ -686,7 +689,17 @@ wt() {
   fi
   cd "$worktrees_dir/$name" || return 1
   _wt_link_ignored "$root" .
+  _wt_warm_worktree "$PWD"
   _wt_run_post_create_hook "$root" "$PWD"
+}
+
+_wt_warm_worktree() {
+  local new_worktree="$1"
+  [[ "${WT_AUTO_WARM:-1}" == "1" ]] || return 0
+  local warm_bin="${functions_source[wt]:A:h}/wt-warm"
+  [[ -x "$warm_bin" ]] || warm_bin="$(command -v wt-warm 2>/dev/null || true)"
+  [[ -n "$warm_bin" && -x "$warm_bin" ]] || return 0
+  "$warm_bin" "$new_worktree" || echo "wt: warning: wt-warm failed for $new_worktree" >&2
 }
 
 # Keep this contract in sync with worktree/wt-link-ignored. The hook is invoked
