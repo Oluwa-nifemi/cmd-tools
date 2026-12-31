@@ -99,6 +99,7 @@ if [ "$eval_exit" -eq 0 ]; then
     fi
 fi
 
-touch_registry_entry "$root"
+# Bookkeeping must not turn a successful evaluation into a failure.
+touch_registry_entry "$root" || echo "runrepl: could not update the REPL registry" >&2
 exit "$eval_exit"
 

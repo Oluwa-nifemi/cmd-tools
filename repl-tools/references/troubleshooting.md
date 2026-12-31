@@ -4,7 +4,8 @@
 
 Starting a REPL can take up to 240s on a busy machine
 (`ZED_CLOJURE_REPL_START_SECONDS`). A normal startup returns once ready. A
-failed startup returns at once. Let the call that started it finish.
+failed startup returns at once, with the log path and the first exception. Let
+the call that started it finish.
 
 A second `startrepl` or `runrepl` for the same project waits on the startup
 lock for 240s (`ZED_CLOJURE_REPL_LOCK_WAIT_SECONDS`), then fails with the lock
@@ -16,8 +17,21 @@ out, or you will not see that error.
 `startrepl`, `runrepl` and `repls` stop a REPL when its worktree folder is
 deleted or it has been idle for 24 hours (`ZED_CLOJURE_REPL_IDLE_SECONDS`).
 Starting a REPL evicts the least recently used one at the cap of 3
-(`ZED_CLOJURE_MAX_REPLS`), like Zed's own REPL manager. A REPL serving an app
-on a non-loopback port is never stopped by idleness or the cap.
+(`ZED_CLOJURE_MAX_REPLS`). Idleness and the cap never stop a REPL that has a
+client connected to its nREPL port, or that serves an app on a non-loopback
+port. If nothing can be evicted, the new REPL starts over the cap and says so.
+
+Every stop is recorded with its time and reason in
+`~/.cache/zed-clojure-repl/evictions.log`. Read it when a REPL has disappeared.
+
+A registry file that cannot be parsed is moved aside with a `.corrupt` suffix.
+
+## cider-nrepl
+
+For Leiningen and `nrepl.cmdline` deps.edn projects, `startrepl` adds
+cider-nrepl without editing the project, and retries without it if startup
+fails. `ZED_CLOJURE_CIDER_NREPL=0` turns this off. The tools here do not need
+it; it is only useful to editors such as Calva or CIDER.
 
 ## Heap limit
 

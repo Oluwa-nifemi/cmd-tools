@@ -104,6 +104,7 @@ Use `runrepl --fresh` only when stale state is widespread.
 ## When something fails
 
 - No REPL can be resolved or started: stop and report. Do not guess a port.
+- A REPL disappeared: `~/.cache/zed-clojure-repl/evictions.log` says when and why.
 - REPL stale, disconnected or unresponsive: `killrepl`, `startrepl`, reload namespaces, retry once. If it fails again, report the error. Debugging a dead session wastes time.
 - Startup or lock wait times out (lock path and owner PID in the error): `killrepl --force`, `startrepl` once, retry once, then report.
 - `OutOfMemoryError`, timeouts, env vars, auto-cleanup: read [references/troubleshooting.md](references/troubleshooting.md).

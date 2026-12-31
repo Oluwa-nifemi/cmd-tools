@@ -62,7 +62,9 @@ clear_startup_lock() {
         exit 1
     fi
     # The REPL runs in its own session, so its PID is also its process group.
-    [ -n "$child" ] && kill -TERM "-$child" 2>/dev/null || true
+    if [ -n "$child" ] && kill -TERM "-$child" 2>/dev/null; then
+        log_stop "$root" "$child" "killrepl --force during startup"
+    fi
     [ -n "$owner" ] && kill -TERM "$owner" 2>/dev/null || true
     remove_lock "$lock_path"
     echo "Cleared REPL startup lock for $name."
@@ -76,25 +78,20 @@ fi
 # Kill the process group and remove the registry entry. Using killpg via
 # Python because the REPL runs in its own session (setsid in start_repl),
 # and we want the JVM and its children to all receive the signal.
-python3 - "$REPL_REGISTRY" "$root" <<'PY'
-import json
+python3 - "$REPL_REGISTRY" "$root" "$REPL_EVICTION_LOG" <<'PY'
 import os
 import signal
 import sys
+import time
 
-path, root = sys.argv[1:]
-try:
-    with open(path) as handle:
-        registry = json.load(handle)
-except FileNotFoundError:
-    print(f"killrepl: no registry file — nothing to kill.", file=sys.stderr)
-    raise SystemExit(1)
-except (OSError, json.JSONDecodeError) as error:
-    print(f"killrepl: cannot read registry: {error}", file=sys.stderr)
-    raise SystemExit(1)
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.environ["REPL_LIB_DIR"])
+import repl_registry
 
-entries = registry.get("worktrees", {})
-entry = entries.get(root)
+path, root, eviction_log = sys.argv[1:]
+entries = repl_registry.load(path)["worktrees"]
+key = repl_registry.find_key(entries, root)
+entry = entries.get(key)
 if not entry:
     name = root.rstrip("/").rsplit("/", 1)[-1]
     print(f"killrepl: no registry entry for {name}", file=sys.stderr)
@@ -107,6 +104,10 @@ name = root.rstrip("/").rsplit("/", 1)[-1]
 try:
     os.killpg(os.getpgid(pid), signal.SIGTERM)
     print(f"Killed REPL for {name} (pid {pid}, port {port}).")
+    stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    print(f"stopped REPL for {name} (pid {pid}): killrepl", file=sys.stderr)
+    with open(eviction_log, "a") as handle:
+        handle.write(f"{stamp}\t{root}\tpid={pid}\tkillrepl\n")
 except ProcessLookupError:
     print(f"REPL for {name} (pid {pid}) was already dead — cleaning registry.")
 except PermissionError:
@@ -114,8 +115,5 @@ except PermissionError:
     raise SystemExit(1)
 
 # Remove from registry so `repls` doesn't show a stale entry
-del entries[root]
-with open(path, "w") as handle:
-    json.dump(registry, handle, indent=2)
-    handle.write("\n")
+repl_registry.forget(path, key, entry["pid"])
 PY

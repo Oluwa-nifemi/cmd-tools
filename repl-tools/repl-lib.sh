@@ -3,10 +3,14 @@
 set -eu
 
 . "$SCRIPT_DIR/aot-cache.sh"
+# The Python snippets below import repl_registry.py from here.
+export REPL_LIB_DIR="$SCRIPT_DIR"
 
 REPL_CACHE_DIR="${HOME}/.cache/zed-clojure-repl"
 REPL_REGISTRY="${REPL_CACHE_DIR}/registry.json"
 REPL_LOCK_DIR="${REPL_CACHE_DIR}/locks"
+# One line per REPL these tools stop: time, worktree, pid, reason.
+REPL_EVICTION_LOG="${REPL_CACHE_DIR}/evictions.log"
 # Starts Leiningen projects from a prebuilt image of the loaded code. Optional:
 # without it, startrepl uses lein.
 REPL_FASTLEIN="${REPL_FASTLEIN:-$HOME/.local/share/fastlein/fastlein}"
@@ -24,11 +28,12 @@ REPL_IDLE_TIMEOUT="${ZED_CLOJURE_REPL_IDLE_SECONDS:-86400}"
 # or it has been idle past REPL_IDLE_TIMEOUT. Dead entries are dropped. With
 # MODE=reserve it also evicts least-recently-used REPLs until one more fits
 # under REPL_MAX, matching enforce_limit in the editor. A REPL serving an app
-# on a non-loopback port is never stopped for idleness or the cap, and KEEP
-# (the worktree being used right now) is never stopped for idleness.
+# on a non-loopback port, or with a client connected to its nREPL port, is never
+# stopped for idleness or the cap, and KEEP (the worktree being used right now)
+# is never stopped for idleness. When nothing can be evicted the new REPL starts
+# anyway, over the limit.
 prune_registry() {
-    python3 - "$REPL_REGISTRY" "${1:-prune}" "${2:-}" "$REPL_MAX" "$REPL_IDLE_TIMEOUT" <<'PY'
-import json
+    python3 - "$REPL_REGISTRY" "${1:-prune}" "${2:-}" "$REPL_MAX" "$REPL_IDLE_TIMEOUT" "$REPL_EVICTION_LOG" <<'PY'
 import os
 import signal
 import socket
@@ -36,23 +41,18 @@ import subprocess
 import sys
 import time
 
-path, mode, keep, max_repls, idle_timeout = sys.argv[1:]
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.environ["REPL_LIB_DIR"])
+import repl_registry
+
+path, mode, keep, max_repls, idle_timeout, eviction_log = sys.argv[1:]
 try:
     max_repls = max(int(max_repls), 1)
 except ValueError:
     max_repls = 3
 idle_timeout = int(idle_timeout)
 
-try:
-    with open(path) as handle:
-        registry = json.load(handle)
-except FileNotFoundError:
-    raise SystemExit(0)
-except (OSError, json.JSONDecodeError) as error:
-    print(f"repl-tools: cannot read nREPL registry: {error}", file=sys.stderr)
-    raise SystemExit(0)
-
-entries = registry.get("worktrees", {})
+entries = repl_registry.load(path)["worktrees"]
 hook = os.path.expanduser("~/.config/zed-clojure/on-repl-evicted")
 
 
@@ -88,6 +88,88 @@ def serves_app(entry):
     return any(not name.startswith(("127.0.0.1:", "[::1]:", "localhost:")) for name in names)
 
 
+def process_group(pid):
+    try:
+        return os.getpgid(pid)
+    except OSError:
+        return None
+
+
+def client_connections(port, repl_group):
+    """Outside clients connected to PORT, or None if lsof cannot tell.
+
+    The REPL's own processes do not count: `lein repl` keeps its terminal
+    client connected to its own server for as long as it runs.
+    """
+    try:
+        result = subprocess.run(
+            ["lsof", "-nP", f"-iTCP:{port}", "-sTCP:LISTEN,ESTABLISHED", "-Fpn"],
+            capture_output=True, text=True, timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if result.returncode != 0:
+        return None
+    listening = False
+    accepted = set()
+    client_pids = {}
+    pid = None
+    for line in result.stdout.splitlines():
+        if line.startswith("p"):
+            pid = int(line[1:])
+        if not line.startswith("n"):
+            continue
+        local, arrow, remote = line[1:].partition("->")
+        if local.rsplit(":", 1)[-1] == str(port):
+            if arrow:
+                accepted.add(remote)
+            else:
+                listening = True
+        elif remote.rsplit(":", 1)[-1] == str(port):
+            client_pids[local] = pid  # the client's end of a connection
+    # The REPL answered a probe, so an lsof that shows no listener is blind.
+    if not listening:
+        return None
+    return {
+        client for client in accepted
+        if client not in client_pids or process_group(client_pids[client]) != repl_group
+    }
+
+
+def in_use(entry):
+    try:
+        port = int(entry["port"])
+        group = os.getpgid(int(entry["pid"]))
+    except (KeyError, OSError, TypeError, ValueError):
+        return True
+    first = client_connections(port, group)
+    if first is None:
+        return True
+    if not first:
+        return False
+    # Our own readiness probes (port_answers here or in a concurrent script)
+    # close at once. Only a connection that is still there later is a client.
+    time.sleep(0.3)
+    second = client_connections(port, group)
+    return second is None or bool(first & second)
+
+
+def unchanged(worktree, entry):
+    """False if the REPL was replaced or used since the snapshot."""
+    current = repl_registry.load(path)["worktrees"].get(worktree, {})
+    return all(current.get(key) == entry.get(key) for key in ("pid", "last_used_at"))
+
+
+def record_stop(worktree, pid, reason):
+    stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    try:
+        os.makedirs(os.path.dirname(eviction_log), exist_ok=True)
+        with open(eviction_log, "a") as handle:
+            handle.write(f"{stamp}\t{worktree}\tpid={pid}\t{reason}\n")
+    except OSError as error:
+        print(f"repl-tools: cannot write {eviction_log}: {error}", file=sys.stderr)
+
+
 def stop(worktree, entry, reason):
     pid = int(entry["pid"])
     try:
@@ -99,12 +181,19 @@ def stop(worktree, entry, reason):
         os.killpg(group, signal.SIGKILL)
     except (ProcessLookupError, PermissionError):
         pass
+    # Only our own discovery file: a new REPL may have written one since.
+    port_file = os.path.join(worktree, ".nrepl-port")
     try:
-        os.remove(os.path.join(worktree, ".nrepl-port"))
+        with open(port_file) as handle:
+            ours = handle.read().strip() == str(entry.get("port"))
+        if ours:
+            os.remove(port_file)
     except OSError:
         pass
+    repl_registry.forget(path, worktree, entry.get("pid"))
     name = worktree.rstrip("/").rsplit("/", 1)[-1]
     print(f"stopped REPL for {name} (pid {pid}): {reason}", file=sys.stderr)
+    record_stop(worktree, pid, reason)
     if os.access(hook, os.X_OK):
         subprocess.Popen([hook, "evicted", worktree], stdin=subprocess.DEVNULL,
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -115,35 +204,50 @@ now = time.time()
 live = {}
 for worktree, entry in entries.items():
     if not alive(entry):
+        repl_registry.forget(path, worktree, entry.get("pid"))
         continue
     if not os.path.isdir(worktree):
         stop(worktree, entry, "worktree folder was deleted")
         continue
     idle = now - entry.get("last_used_at", 0)
-    if worktree != keep and idle > idle_timeout and not serves_app(entry):
+    kept = bool(keep) and repl_registry.same_dir(worktree, keep)
+    if (not kept and idle > idle_timeout and not serves_app(entry)
+            and not in_use(entry) and unchanged(worktree, entry)):
         stop(worktree, entry, f"idle for {int(idle // 3600)}h")
         continue
     live[worktree] = entry
 
 if mode == "reserve":
     candidates = sorted(
-        (item for item in live.items() if item[0] != keep and not serves_app(item[1])),
+        (item for item in live.items()
+         if not (keep and repl_registry.same_dir(item[0], keep)) and not serves_app(item[1])),
         key=lambda item: item[1].get("last_used_at", 0),
     )
     while len(live) >= max_repls and candidates:
         worktree, entry = candidates.pop(0)
+        if in_use(entry) or not unchanged(worktree, entry):
+            continue
         stop(worktree, entry, f"at the {max_repls}-REPL limit, least recently used")
         del live[worktree]
+    if len(live) >= max_repls:
+        print(
+            f"repl-tools: {len(live)} REPLs are running (limit {max_repls}) and none "
+            "can be stopped (in use or serving an app); starting another anyway",
+            file=sys.stderr,
+        )
 
-if live != entries:
-    registry["worktrees"] = live
-    with open(path, "w") as handle:
-        json.dump(registry, handle, indent=2)
-        handle.write("\n")
 PY
 }
 
+# The project root as a canonical real path, which is the registry key.
 resolve_project_root() {
+    found="$(find_project_root)"
+    if [ -n "$found" ]; then
+        (CDPATH= cd -- "$found" && pwd -P)
+    fi
+}
+
+find_project_root() {
     root="$(git rev-parse --show-toplevel 2>/dev/null || true)"
     if [ -n "$root" ]; then
         printf '%s\n' "$root"
@@ -176,17 +280,16 @@ require_project_root() {
 # binds the port is its child in the same process group, so compare groups.
 registry_worktree_for_app_port() {
     python3 - "$REPL_REGISTRY" "$1" <<'PY'
-import json
 import os
 import subprocess
 import sys
 
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.environ["REPL_LIB_DIR"])
+import repl_registry
+
 path, app_port = sys.argv[1:]
-try:
-    with open(path) as handle:
-        registry = json.load(handle)
-except (OSError, json.JSONDecodeError):
-    raise SystemExit(0)
+registry = repl_registry.load(path)
 
 
 def pgid(pid):
@@ -235,21 +338,17 @@ PY
 
 registry_port() {
     python3 - "$REPL_REGISTRY" "$1" <<'PY'
-import json
 import os
 import sys
 
-path, root = sys.argv[1:]
-try:
-    with open(path) as handle:
-        registry = json.load(handle)
-except FileNotFoundError:
-    registry = {"worktrees": {}}
-except (OSError, json.JSONDecodeError) as error:
-    print(f"runrepl: cannot read nREPL registry: {error}", file=sys.stderr)
-    raise SystemExit(2)
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.environ["REPL_LIB_DIR"])
+import repl_registry
 
-entries = registry.get("worktrees", {})
+path, root = sys.argv[1:]
+entries = repl_registry.load(path)["worktrees"]
+
+
 def port_answers(port):
     # A live process with a dead port is a phantom: it keeps its registry slot
     # and can never be reached. Check both, cheaply.
@@ -268,18 +367,13 @@ for worktree, entry in entries.items():
     try:
         os.kill(int(entry["pid"]), 0)
         if not port_answers(entry.get("port", 0)):
-            continue
+            raise ConnectionRefusedError
     except (KeyError, OSError, TypeError, ValueError):
+        repl_registry.forget(path, worktree, entry.get("pid"))
         continue
     live[worktree] = entry
 
-if live != entries:
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "w") as handle:
-        json.dump({"worktrees": live}, handle, indent=2)
-        handle.write("\n")
-
-entry = live.get(root)
+entry = live.get(repl_registry.find_key(live, root))
 if entry:
     try:
         print(int(entry["port"]))
@@ -291,23 +385,26 @@ PY
 
 touch_registry_entry() {
     python3 - "$REPL_REGISTRY" "$1" <<'PY'
-import json
+import os
 import sys
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.environ["REPL_LIB_DIR"])
+import repl_registry
 import time
 
 path, root = sys.argv[1:]
-try:
-    with open(path) as handle:
-        registry = json.load(handle)
-except FileNotFoundError:
-    raise SystemExit
 
-entry = registry.get("worktrees", {}).get(root)
-if entry:
-    entry["last_used_at"] = int(time.time())
-    with open(path, "w") as handle:
-        json.dump(registry, handle, indent=2)
-        handle.write("\n")
+
+def touch(entries):
+    key = repl_registry.find_key(entries, root)
+    if key is None:
+        return False
+    entries[key]["last_used_at"] = int(time.time())
+    return True
+
+
+repl_registry.update(path, touch)
 PY
 }
 
@@ -353,11 +450,30 @@ remove_lock() {
     rmdir "$1" 2>/dev/null || true
 }
 
+# 2: the project command failed, 3: it exited, 0: still starting.
+startup_state() {
+    # Leiningen can keep its launcher alive after the project JVM fails.
+    if grep -q 'Subprocess failed (exit code:' "$2" 2>/dev/null; then
+        return 2
+    fi
+    # Leiningen 2.13 prints this and then never exits.
+    if grep -q '^Could not resolve dependencies' "$2" 2>/dev/null; then
+        return 2
+    fi
+    # The launcher writes this line when the project command exits. Its
+    # `tail` stays alive, so the process group alone never shows the exit.
+    if grep -q '^zed-nrepl: REPL process exited' "$2" 2>/dev/null; then
+        return 3
+    fi
+    kill -0 "$1" 2>/dev/null || return 3
+}
+
 wait_for_port() {
     root="$1"
     log_path="$2"
-    elapsed=0
-    while [ "$elapsed" -lt "$REPL_START_TIMEOUT" ]; do
+    pid="$3"
+    deadline="$4"
+    while [ "$(date +%s)" -lt "$deadline" ]; do
         port="$(python3 - "$root" "$log_path" <<'PY'
 import os
 import re
@@ -389,32 +505,37 @@ PY
             printf '%s\n' "$port"
             return 0
         fi
-        # Leiningen can keep its launcher alive after the project JVM fails.
-        # Detect that child failure instead of waiting for the full timeout.
-        if grep -q 'Subprocess failed (exit code:' "$log_path" 2>/dev/null; then
-            return 2
-        fi
-        # The launcher writes this line when the project command exits. Its
-        # `tail` stays alive, so the process group alone never shows the exit.
-        if grep -q '^zed-nrepl: REPL process exited' "$log_path" 2>/dev/null; then
-            return 3
-        fi
+        startup_state "$pid" "$log_path" || return $?
         sleep 1
-        elapsed=$((elapsed + 1))
     done
     return 1
 }
 
+# For stops made from shell; prune_registry writes the same format itself.
+log_stop() {
+    echo "stopped REPL for $(basename "$1") (pid $2): $3" >&2
+    mkdir -p "$REPL_CACHE_DIR"
+    printf '%s\t%s\tpid=%s\t%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$1" "$2" "$3" \
+        >> "$REPL_EVICTION_LOG" || true
+}
+
 stop_repl_process() {
     pid="$1"
+    log_stop "$2" "$pid" "$3"
     # The launcher creates a new session, so its PID is also its process-group
     # ID. Kill the group to avoid leaving Leiningen and its children behind.
     kill -TERM "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
+    tries=0
+    while kill -0 "-$pid" 2>/dev/null && [ "$tries" -lt 5 ]; do
+        sleep 1
+        tries=$((tries + 1))
+    done
+    kill -KILL "-$pid" 2>/dev/null || true
 }
 
 print_startup_failure() {
-    log_path="$1"
-    grep -E 'Exception in thread|Syntax error|Caused by:|Subprocess failed' "$log_path" 2>/dev/null | tail -n 12 >&2 || true
+    echo "runrepl: full log: $1" >&2
+    PYTHONDONTWRITEBYTECODE=1 python3 "$SCRIPT_DIR/repl_startup.py" excerpt "$1" >&2         || tail -n 20 "$1" >&2 || true
 }
 
 repl_accepts_evaluation() {
@@ -446,31 +567,44 @@ register_repl() {
     log_path="$4"
     shift 4
     python3 - "$REPL_REGISTRY" "$root" "$pid" "$port" "$log_path" "$@" <<'PY'
-import json
 import os
 import sys
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.environ["REPL_LIB_DIR"])
+import repl_registry
 import time
 
 path, root, pid, port, log_path, *project_cmd = sys.argv[1:]
-try:
-    with open(path) as handle:
-        registry = json.load(handle)
-except FileNotFoundError:
-    registry = {"worktrees": {}}
-
+root = repl_registry.canonical(root)
 timestamp = int(time.time())
-registry.setdefault("worktrees", {})[root] = {
-    "pid": int(pid),
-    "port": int(port),
-    "log_path": log_path,
-    "started_at": timestamp,
-    "last_used_at": timestamp,
-    "project_cmd": project_cmd,
-}
-os.makedirs(os.path.dirname(path), exist_ok=True)
-with open(path, "w") as handle:
-    json.dump(registry, handle, indent=2)
-    handle.write("\n")
+
+
+def running(entry):
+    try:
+        os.kill(int(entry["pid"]), 0)
+    except (KeyError, OSError, TypeError, ValueError):
+        return False
+    return True
+
+
+def register(entries):
+    # Drop stale spellings of this directory. A live one stays tracked.
+    for key in list(entries):
+        if key != root and repl_registry.same_dir(key, root) and not running(entries[key]):
+            del entries[key]
+    entries[root] = {
+        "pid": int(pid),
+        "port": int(port),
+        "log_path": log_path,
+        "started_at": timestamp,
+        "last_used_at": timestamp,
+        "project_cmd": project_cmd,
+    }
+    return True
+
+
+repl_registry.update(path, register)
 PY
 }
 
@@ -479,10 +613,13 @@ PY
 # descending, so index 1 is always the most-recently-used REPL.
 resolve_worktree_by_index() {
     python3 - "$REPL_REGISTRY" "$1" <<'PY'
-import json
 import os
 import socket
 import sys
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.environ["REPL_LIB_DIR"])
+import repl_registry
 
 path, index_str = sys.argv[1:]
 try:
@@ -491,15 +628,7 @@ except ValueError:
     print(f"killrepl: '{index_str}' is not a number", file=sys.stderr)
     raise SystemExit(1)
 
-try:
-    with open(path) as handle:
-        registry = json.load(handle)
-except FileNotFoundError:
-    print("No REPLs running.", file=sys.stderr)
-    raise SystemExit(1)
-except (OSError, json.JSONDecodeError) as error:
-    print(f"Cannot read registry: {error}", file=sys.stderr)
-    raise SystemExit(1)
+registry = repl_registry.load(path)
 
 def port_answers(port):
     try:
@@ -603,6 +732,10 @@ start_repl() {
     # JVM and make us evaluate a server that no longer exists. The registry
     # check above proved no live REPL owns this worktree, so this file is stale.
     rm -f "$root/.nrepl-port"
+    if ! command -v clj-nrepl-eval >/dev/null 2>&1; then
+        echo "runrepl: clj-nrepl-eval is not on PATH; cannot check that a REPL is ready" >&2
+        return 1
+    fi
     prune_registry reserve "$root"
 
     set -- $(project_command "$root")
@@ -620,14 +753,68 @@ start_repl() {
             launch_kind="lein-aot-jar"
         fi
     fi
-    program="$1"
-    shift
     log_path="$(log_path_for "$root")"
     mkdir -p "$(dirname "$log_path")"
-    : > "$log_path"
-    launch_ms="$(python3 -c 'import time; print(int(time.time() * 1000))' 2>/dev/null || echo 0)"
 
     echo "starting REPL for $(basename "$root"), 4-40s" >&2
+    launch_cmd="$(printf '%s\n' "$@")"
+    cider_cmd="$(PYTHONDONTWRITEBYTECODE=1 python3 "$SCRIPT_DIR/repl_startup.py" cider "$root" "$@")" || cider_cmd=
+    launched=false
+    if [ -n "$cider_cmd" ]; then
+        if with_lines "$cider_cmd" launch_repl; then
+            launched=true
+            launch_cmd="$cider_cmd"
+        else
+            # killrepl --force stops this shell and removes the lock: no retry.
+            sleep 1
+            if ! kill -0 "$$" 2>/dev/null || [ "$(cat "$lock_path/pid" 2>/dev/null)" != "$$" ]; then
+                return 1
+            fi
+            cp "$log_path" "$log_path.cider" 2>/dev/null || true
+            echo "runrepl: startup with cider-nrepl failed (log: $log_path.cider); retrying once without it" >&2
+            rm -f "$root/.nrepl-port"
+        fi
+    fi
+    if [ "$launched" = false ]; then
+        if ! launch_repl "$@"; then
+            report_startup_failure
+            return 1
+        fi
+        if [ -n "$cider_cmd" ]; then
+            echo "runrepl: started without cider-nrepl" >&2
+        fi
+    fi
+    pid="$LAUNCH_PID"
+    port="$LAUNCH_PORT"
+
+    with_lines "$launch_cmd" register_repl "$root" "$pid" "$port" "$log_path"
+    log_repl_start "$root" "$launch_ms" true "$launch_kind" "$log_path" ""
+    if [ -n "$aot_jar" ] && [ ! -f "$aot_jar" ]; then
+        echo "precompiling libraries in the background; later starts will be faster" >&2
+        nohup nice "$SCRIPT_DIR/aot-cache.sh" build "$root" > "$REPL_CACHE_DIR/aot-build.log" 2>&1 < /dev/null &
+    fi
+    printf '%s\n' "$port"
+}
+
+# Runs "$@" followed by one argument per line of $1.
+with_lines() {
+    lines="$1"
+    shift
+    while IFS= read -r argument; do
+        set -- "$@" "$argument"
+    done <<EOF
+$lines
+EOF
+    "$@"
+}
+
+# Starts "$@" in $root and waits until its nREPL evaluates. Sets LAUNCH_PID and
+# LAUNCH_PORT, or LAUNCH_FAILURE after stopping the process. Uses the caller's
+# root, log_path, lock_path and launch_kind.
+launch_repl() {
+    : > "$log_path"
+    launch_ms="$(python3 -c 'import time; print(int(time.time() * 1000))' 2>/dev/null || echo 0)"
+    deadline=$(($(date +%s) + REPL_START_TIMEOUT))
     (
         cd "$root"
         exec env ZED_NREPL_LOG="$log_path" python3 -c '
@@ -645,51 +832,51 @@ os.execvpe(
     ],
     os.environ,
 )
-' "$program" "$@"
+' "$@"
     ) >/dev/null 2>&1 &
-    pid=$!
+    LAUNCH_PID=$!
     # killrepl --force reads this to stop a startup that has no registry entry.
-    printf '%s\n' "$pid" > "$lock_path/child_pid"
+    printf '%s\n' "$LAUNCH_PID" > "$lock_path/child_pid"
 
     wait_status=0
-    port="$(wait_for_port "$root" "$log_path")" || wait_status=$?
-    if [ "$wait_status" -ne 0 ]; then
-        stop_repl_process "$pid"
-        if [ "$wait_status" -eq 2 ]; then
-            echo "runrepl: project failed while starting nREPL in $root" >&2
-            print_startup_failure "$log_path"
-            log_repl_start "$root" "$launch_ms" false "$launch_kind" "$log_path" "subprocess_failed"
-        elif [ "$wait_status" -eq 3 ]; then
-            echo "runrepl: REPL process exited before nREPL started in $root; see $log_path" >&2
-            tail -n 12 "$log_path" >&2
-            log_repl_start "$root" "$launch_ms" false "$launch_kind" "$log_path" "exited_early"
-        else
-            echo "runrepl: timed out waiting for nREPL in $root after ${REPL_START_TIMEOUT}s; see $log_path" >&2
-            log_repl_start "$root" "$launch_ms" false "$launch_kind" "$log_path" "timeout"
+    LAUNCH_PORT="$(wait_for_port "$root" "$log_path" "$LAUNCH_PID" "$deadline")" || wait_status=$?
+    # A listening socket is not proof of readiness, and a slow JVM is not a
+    # broken one: keep probing while it lives, up to the start timeout.
+    while [ "$wait_status" -eq 0 ]; do
+        remaining=$((deadline - $(date +%s)))
+        if [ "$remaining" -le 0 ]; then
+            wait_status=4
+            break
         fi
-        return 1
-    fi
-
-    if ! repl_accepts_evaluation "$port" "$REPL_EVAL_TIMEOUT"; then
-        stop_repl_process "$pid"
-        if grep -q 'Subprocess failed (exit code:' "$log_path" 2>/dev/null; then
-            echo "runrepl: project failed while starting nREPL in $root" >&2
-            print_startup_failure "$log_path"
-            log_repl_start "$root" "$launch_ms" false "$launch_kind" "$log_path" "subprocess_failed"
-        else
-            echo "runrepl: nREPL on port $port did not accept an evaluation within ${REPL_EVAL_TIMEOUT}s; see $log_path" >&2
-            log_repl_start "$root" "$launch_ms" false "$launch_kind" "$log_path" "eval_failed"
+        if [ "$remaining" -gt "$REPL_EVAL_TIMEOUT" ]; then
+            remaining="$REPL_EVAL_TIMEOUT"
         fi
-        return 1
-    fi
+        if repl_accepts_evaluation "$LAUNCH_PORT" "$remaining"; then
+            return 0
+        fi
+        startup_state "$LAUNCH_PID" "$log_path" || wait_status=$?
+        sleep 1
+    done
 
-    register_repl "$root" "$pid" "$port" "$log_path" "$program" "$@"
-    log_repl_start "$root" "$launch_ms" true "$launch_kind" "$log_path" ""
-    if [ -n "$aot_jar" ] && [ ! -f "$aot_jar" ]; then
-        echo "precompiling libraries in the background; later starts will be faster" >&2
-        nohup nice "$SCRIPT_DIR/aot-cache.sh" build "$root" > "$REPL_CACHE_DIR/aot-build.log" 2>&1 < /dev/null &
-    fi
-    printf '%s\n' "$port"
+    case "$wait_status" in
+        2) LAUNCH_FAILURE=subprocess_failed ;;
+        3) LAUNCH_FAILURE=exited_early ;;
+        4) LAUNCH_FAILURE=eval_failed ;;
+        *) LAUNCH_FAILURE=timeout ;;
+    esac
+    stop_repl_process "$LAUNCH_PID" "$root" "startup failed ($LAUNCH_FAILURE)"
+    log_repl_start "$root" "$launch_ms" false "$launch_kind" "$log_path" "$LAUNCH_FAILURE"
+    return 1
+}
+
+report_startup_failure() {
+    case "$LAUNCH_FAILURE" in
+        subprocess_failed) echo "runrepl: project failed while starting nREPL in $root" >&2 ;;
+        exited_early) echo "runrepl: REPL process exited before nREPL was ready in $root" >&2 ;;
+        eval_failed) echo "runrepl: nREPL on port $LAUNCH_PORT did not accept an evaluation within ${REPL_START_TIMEOUT}s in $root" >&2 ;;
+        *) echo "runrepl: timed out waiting for nREPL in $root after ${REPL_START_TIMEOUT}s" >&2 ;;
+    esac
+    print_startup_failure "$log_path"
 }
 
 log_repl_start() {
